@@ -1,7 +1,6 @@
 """Local Llama 3 text model with optional Llama 3 RoPE scaling."""
 
-from transformers import LlamaConfig
-
+from ..engine.attention import QKVProjection
 from ..layers.transformer import DecoderLayer, GatedMLP, GroupedQueryAttention
 from ._decoder import DecoderForCausalLM, DecoderModel
 
@@ -9,8 +8,10 @@ __all__ = ["LlamaAttention", "LlamaMLP", "LlamaDecoderLayer", "LlamaModel", "Lla
 
 
 class LlamaAttention(GroupedQueryAttention):
-    def __init__(self, config, layer_idx):
-        super().__init__(config, layer_idx, normalize_qk=False)
+    def __init__(self, config, layer_idx, *, qkv_projection=QKVProjection.SEPARATE):
+        super().__init__(
+            config, layer_idx, normalize_qk=False, qkv_projection=qkv_projection
+        )
 
 
 class LlamaMLP(GatedMLP):
@@ -19,19 +20,20 @@ class LlamaMLP(GatedMLP):
 
 
 class LlamaDecoderLayer(DecoderLayer):
-    def __init__(self, config, layer_idx):
-        super().__init__(config, LlamaAttention(config, layer_idx), LlamaMLP(config))
+    def __init__(self, config, layer_idx, *, qkv_projection=QKVProjection.SEPARATE):
+        attention = LlamaAttention(config, layer_idx, qkv_projection=qkv_projection)
+        super().__init__(config, attention, LlamaMLP(config))
 
 
 class LlamaModel(DecoderModel):
-    config_class = LlamaConfig
+    model_type = "llama"
 
-    def __init__(self, config):
-        super().__init__(config, LlamaDecoderLayer)
+    def __init__(self, config, *, qkv_projection=QKVProjection.SEPARATE):
+        super().__init__(config, LlamaDecoderLayer, qkv_projection=qkv_projection)
 
 
 class LlamaForCausalLM(DecoderForCausalLM):
-    config_class = LlamaConfig
+    model_type = "llama"
 
-    def __init__(self, config):
-        super().__init__(config, LlamaModel)
+    def __init__(self, config, *, qkv_projection=QKVProjection.SEPARATE):
+        super().__init__(config, LlamaModel, qkv_projection=qkv_projection)

@@ -2,5 +2,6 @@
 <uni-llm>
     <model_id>Qwen/Qwen3-0.6B</model_id>
     <device>cuda</device>
+    <qkv_projection>separate</qkv_projection>
     <max_new_tokens>64</max_new_tokens>
 </uni-llm>

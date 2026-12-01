@@ -6,6 +6,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .config import EngineConfig
+from .engine.attention import QKVProjection
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ def read_config(path: Path) -> GenerationRequest:
     if root.tag != "uni-llm" or root.attrib or (root.text or "").strip():
         raise ValueError("expected a <uni-llm> root with settings as child elements")
 
-    fields = {"model_id", "device", "max_new_tokens"}
+    fields = {"model_id", "device", "max_new_tokens", "qkv_projection"}
     settings = {}
     for child in root:
         if child.tag not in fields:
@@ -37,6 +38,11 @@ def read_config(path: Path) -> GenerationRequest:
         raise ValueError("max_new_tokens must be a positive integer") from None
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens must be a positive integer")
+    if "qkv_projection" in settings:
+        try:
+            settings["qkv_projection"] = QKVProjection(settings["qkv_projection"])
+        except ValueError:
+            raise ValueError("qkv_projection must be separate or packed") from None
     return GenerationRequest(EngineConfig(**settings), max_new_tokens)
 
 

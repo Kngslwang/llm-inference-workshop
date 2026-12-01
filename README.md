@@ -4,8 +4,8 @@ UniLLM is a scaffold for a configurable GPU inference engine targeting
 [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B). `EngineConfig` defines
 the model, device, and component choices.
 The repository includes runnable PyTorch model implementations, a single-prompt
-generation CLI, and configuration previews. Engine scheduling and benchmark
-timing are future work.
+generation CLI, and a timed QKV comparison. Engine scheduling and batched
+benchmarking are future work.
 
 ```text
 unillm/
@@ -29,15 +29,39 @@ example.py
 .gitignore
 ```
 
-| Component | Configuration choices |
-| --- | --- |
-| Scheduler | Static batching, continuous batching, cache-aware scheduling |
-| KV cache manager | Contiguous allocation, paged allocation |
-| Prefix reuse | No reuse, hash-based APC, tree-based RadixAttention |
-| Attention | Standard, FlashAttention, paged attention |
-| Decoding | Normal decoding, EAGLE, Medusa, DFlash, tree speculation |
-| Compression | Independent weight and KV cache quantization settings |
-| Parallelism | Single GPU, tensor, pipeline, expert, sequence/context parallelism |
+## Selections
+
+### Model layers
+
+| Stage | Runnable today | Planned alternatives |
+| --- | --- | --- |
+| Input layout | Dense token IDs with optional padding mask | Packed token IDs with sequence boundaries |
+| Token embedding | `nn.Embedding` | `VocabParallelEmbedding` |
+| QKV projection | Separate Q, K, V (`separate`) or one packed linear (`packed`) | Tensor-parallel `QKVParallelLinear` |
+| QK normalization and RoPE | Qwen3 QK RMSNorm and rotary embeddings | |
+| Attention | Standard causal attention | FlashAttention, paged attention |
+| Output projection | `nn.Linear` | `RowParallelLinear` |
+| Residual and RMSNorm | Separate residual add and RMSNorm | Fused add and RMSNorm |
+| SwiGLU MLP | Separate gate and up projections | Packed gate and up projections, tensor-parallel SwiGLU |
+| Final RMSNorm | RMSNorm | |
+| LM head | Dense vocabulary projection | `ParallelLMHead` |
+
+Set `<qkv_projection>separate</qkv_projection>` or
+`<qkv_projection>packed</qkv_projection>` in [`configs/qwen3.xml`](configs/qwen3.xml).
+Both paths load the same checkpoint. The [layer comparison](docs/module-selections.md)
+links the original implementations and includes the latency and throughput benchmark.
+
+### Engine components
+
+| Component | Runnable today | Planned alternatives |
+| --- | --- | --- |
+| Scheduler | One request at a time | Static batching, continuous batching, cache-aware scheduling |
+| KV cache manager | Contiguous KV cache | Paged KV cache |
+| Prefix reuse | No reuse across requests | Hash-based automatic prefix caching (APC), tree-based RadixAttention |
+| Attention backend | Standard causal attention | FlashAttention, paged attention |
+| Decoding | Greedy autoregressive decoding | Sampling, speculative decoding with EAGLE, Medusa, DFlash, or tree speculation |
+| Compression | Model and KV cache in floating point | Weight quantization and KV cache quantization as independent choices |
+| Parallelism | Single GPU | Tensor, pipeline, expert, and sequence/context parallelism |
 
 In the planned runtime, the scheduler groups requests for prefill and decode.
 The prefix system checks for reusable KV states, and the KV cache manager
@@ -50,12 +74,12 @@ checking their runtime compatibility.
 
 ## Local models
 
-`unillm.models.qwen3` and `unillm.models.llama3` define the model classes locally.
-The projections, Qwen3 Q/K normalization, rotary embedding application, MLP,
-and decoder loop live in UniLLM. PyTorch provides tensor operations, and
-Transformers provides configuration, checkpoint loading, RoPE frequency
-initialization, and the default append-only cache. The models were tested
-with PyTorch 2.6 and Transformers 4.51.3.
+`unillm.models.qwen3` and `unillm.models.llama3` are plain PyTorch modules.
+UniLLM owns the model configuration, RoPE, forward pass, output types, and
+KV cache. Its checkpoint loader reads local or Hub `config.json` files and
+loads single-file or sharded SafeTensors checkpoints. Transformers is used
+for tokenization in the examples and CLI; the model and attention modules
+can be imported independently of it.
 
 ```python
 import torch
@@ -75,8 +99,10 @@ with torch.inference_mode():
 ```
 
 The standard backend handles dense causal attention and accepts a 2-D padding
-mask spanning the cached and current tokens. The local models cover full
-causal Qwen3 and text-only Llama 3, with default or Llama 3 RoPE scaling.
+mask spanning the cached and current tokens. Its
+[`ContiguousKVCache`](unillm/engine/kv_cache/contiguous.py) stores K/V by layer.
+The local models cover full causal Qwen3 and text-only Llama 3, with default
+or Llama 3 RoPE scaling.
 
 Pass an `attention_kernel` to either model to change how it reads and writes
 the cache. The kernel receives post-RoPE Q/K/V, layer index, cache positions,
@@ -86,10 +112,10 @@ pass `cache_position` explicitly. See
 [`AttentionKernel`](unillm/engine/attention/standard.py) for the full contract.
 
 A future decode accelerator can submit multiple candidate tokens in one
-forward call and inspect their logits. The standard cache is updated in
-place, so the accelerator will need to roll it back when candidates are
-rejected. FlashAttention, paged cache allocation, and speculative
-verification are still to be implemented.
+forward call and inspect their logits. The standard cache updates in place.
+Call `cache.truncate(accepted_length)` with the total length of the accepted
+prefix to drop rejected candidates from every layer. FlashAttention, paged
+cache allocation, and speculative verification are still to be implemented.
 
 ## Command line
 
@@ -108,8 +134,11 @@ it does not apply a chat template.
 
 The XML accepts `model_id` (a Qwen3 or text Llama repository ID or local
 checkpoint directory), `device` (the sample uses `cuda`, with `cpu` also
-available), and `max_new_tokens` (a positive integer). The included
-config defaults to Qwen3-0.6B on CUDA with up to 64 generated tokens.
+available), `max_new_tokens` (a positive integer), and `qkv_projection`
+(`separate` or `packed`). The included config selects separate QKV for
+Qwen3-0.6B on CUDA with up to 64 generated tokens. See
+[layer selections](docs/module-selections.md) for the model layers and
+[benchmark command](docs/module-selections.md#qkv-comparison-metrics).
 
 ## TODO
 
@@ -119,13 +148,15 @@ config defaults to Qwen3-0.6B on CUDA with up to 64 generated tokens.
   and cached prefill and decode.
 - [x] Compare logits against Transformers on small CPU checkpoints and verify
   cached decoding and custom attention kernel dispatch.
+- [x] Own the model runtime and dense KV cache in UniLLM, and load SafeTensors
+  checkpoints directly.
 - [ ] Validate the full Qwen3-0.6B checkpoint on CUDA with and without caching.
 - [ ] Add an engine runner that wires `EngineConfig` to implemented backends
   and rejects unsupported combinations.
 - [x] Add single-prompt greedy generation with EOS stopping and an XML-driven CLI.
 - [ ] Add sampling and connect the generation loop to `chat.py`.
-- [ ] Turn `bench.py` into a baseline benchmark for time to first token,
-  output tokens per second, and peak GPU memory.
+- [x] Time single-request generation for separate and packed QKV in `bench.py`.
+- [ ] Measure peak GPU memory and benchmark batched workloads.
 
 ### Batching, cache, and attention
 

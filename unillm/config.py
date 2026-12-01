@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from .engine.attention import AttentionBackend
+from .engine.attention import AttentionBackend, QKVProjection
 from .engine.compression import CompressionConfig
 from .engine.decoding import DecodingStrategy
 from .engine.kv_cache import KVCacheAllocation
@@ -25,3 +25,4 @@ class EngineConfig:
     decoding: DecodingStrategy = DecodingStrategy.NORMAL
     compression: CompressionConfig = field(default_factory=CompressionConfig)
     parallelism: ParallelismStrategy = ParallelismStrategy.SINGLE_GPU
+    qkv_projection: QKVProjection = QKVProjection.SEPARATE

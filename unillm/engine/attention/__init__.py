@@ -3,6 +3,11 @@
 from enum import Enum
 
 
+class QKVProjection(str, Enum):
+    SEPARATE = "separate"
+    PACKED = "packed"
+
+
 class AttentionBackend(str, Enum):
     STANDARD = "standard"
     FLASH = "flash"

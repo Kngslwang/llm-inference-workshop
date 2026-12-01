@@ -4,7 +4,7 @@ from typing import Optional, Protocol
 
 import torch
 from torch import Tensor
-from transformers.cache_utils import DynamicCache
+from ..kv_cache.contiguous import ContiguousKVCache
 
 
 class AttentionKernel(Protocol):
@@ -29,8 +29,8 @@ def standard_attention(
     """Compute dense grouped-query attention with optional key padding."""
     past_length = 0
     if cache is not None:
-        if type(cache) is not DynamicCache:
-            raise TypeError("Standard attention requires a Transformers DynamicCache")
+        if not isinstance(cache, ContiguousKVCache):
+            raise TypeError("Standard attention requires a UniLLM ContiguousKVCache")
         past_length = cache.get_seq_length(layer_idx)
 
     key_length = past_length + key.size(-2)

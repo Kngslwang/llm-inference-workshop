@@ -1,9 +1,13 @@
 """Shared building blocks for the local decoder-only models."""
 
+import math
+
 import torch
 from torch import nn
-from transformers.activations import ACT2FN
-from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+from torch.nn import functional as F
+
+from ..engine.attention import QKVProjection
+from .projection import PackedQKVLinear
 
 
 class RMSNorm(nn.Module):
@@ -21,18 +25,27 @@ class RMSNorm(nn.Module):
 class RotaryEmbedding(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.config = config
-        scaling = config.rope_scaling or {}
-        self.rope_type = scaling.get("rope_type", scaling.get("type", "default"))
+        self.head_dim = config.head_dim or config.hidden_size // config.num_attention_heads
+        self.theta = config.rope_theta
+        self.scaling = config.rope_scaling or {}
+        self.rope_type = self.scaling.get("rope_type", self.scaling.get("type", "default"))
         if self.rope_type not in {"default", "llama3"}:
             raise ValueError(f"Unsupported RoPE type: {self.rope_type}")
 
     def forward(self, hidden, position_ids):
         # Build frequencies in FP32, including when weights are loaded in BF16.
-        inv_freq, scale = ROPE_INIT_FUNCTIONS[self.rope_type](self.config, hidden.device)
-        angles = position_ids.unsqueeze(-1).float() * inv_freq
+        pair_indices = torch.arange(0, self.head_dim, 2, device=hidden.device, dtype=torch.float32)
+        frequencies = self.theta ** (-pair_indices / self.head_dim)
+        if self.rope_type == "llama3":
+            factor = self.scaling["factor"]
+            low = self.scaling["low_freq_factor"]
+            high = self.scaling["high_freq_factor"]
+            cycles = frequencies * self.scaling["original_max_position_embeddings"] / math.tau
+            blend = ((cycles - low) / (high - low)).clamp(0, 1)
+            frequencies = frequencies * (blend + (1 - blend) / factor)
+        angles = position_ids.unsqueeze(-1).float() * frequencies
         angles = torch.cat((angles, angles), dim=-1)
-        return (angles.cos() * scale).to(hidden.dtype), (angles.sin() * scale).to(hidden.dtype)
+        return angles.cos().to(hidden.dtype), angles.sin().to(hidden.dtype)
 
 
 def apply_rotary(hidden, position_embeddings):
@@ -48,14 +61,15 @@ class GatedMLP(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=bias)
         self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=bias)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=bias)
-        self.activation = ACT2FN[config.hidden_act]
+        if config.hidden_act != "silu":
+            raise ValueError(f"Unsupported gated MLP activation: {config.hidden_act}")
 
     def forward(self, hidden):
-        return self.down_proj(self.activation(self.gate_proj(hidden)) * self.up_proj(hidden))
+        return self.down_proj(F.silu(self.gate_proj(hidden)) * self.up_proj(hidden))
 
 
 class GroupedQueryAttention(nn.Module):
-    def __init__(self, config, layer_idx, *, normalize_qk):
+    def __init__(self, config, layer_idx, *, normalize_qk, qkv_projection=QKVProjection.SEPARATE):
         super().__init__()
         self.layer_idx = layer_idx
         self.head_dim = getattr(config, "head_dim", None) or (
@@ -64,9 +78,15 @@ class GroupedQueryAttention(nn.Module):
         self.scale = self.head_dim ** -0.5
         query_width = config.num_attention_heads * self.head_dim
         kv_width = config.num_key_value_heads * self.head_dim
-        self.q_proj = nn.Linear(config.hidden_size, query_width, bias=config.attention_bias)
-        self.k_proj = nn.Linear(config.hidden_size, kv_width, bias=config.attention_bias)
-        self.v_proj = nn.Linear(config.hidden_size, kv_width, bias=config.attention_bias)
+        self.qkv_projection = QKVProjection(qkv_projection)
+        if self.qkv_projection is QKVProjection.PACKED:
+            self.qkv_proj = PackedQKVLinear(
+                config.hidden_size, query_width, kv_width, bias=config.attention_bias
+            )
+        else:
+            self.q_proj = nn.Linear(config.hidden_size, query_width, bias=config.attention_bias)
+            self.k_proj = nn.Linear(config.hidden_size, kv_width, bias=config.attention_bias)
+            self.v_proj = nn.Linear(config.hidden_size, kv_width, bias=config.attention_bias)
         self.o_proj = nn.Linear(query_width, config.hidden_size, bias=config.attention_bias)
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps) if normalize_qk else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps) if normalize_qk else nn.Identity()
@@ -75,9 +95,13 @@ class GroupedQueryAttention(nn.Module):
         return projected.unflatten(-1, (-1, self.head_dim)).transpose(1, 2)
 
     def forward(self, hidden, position_embeddings, *, attention_kernel, **kernel_kwargs):
-        query = self.q_norm(self._split_heads(self.q_proj(hidden)))
-        key = self.k_norm(self._split_heads(self.k_proj(hidden)))
-        value = self._split_heads(self.v_proj(hidden))
+        if self.qkv_projection is QKVProjection.PACKED:
+            query, key, value = self.qkv_proj(hidden)
+        else:
+            query, key, value = self.q_proj(hidden), self.k_proj(hidden), self.v_proj(hidden)
+        query = self.q_norm(self._split_heads(query))
+        key = self.k_norm(self._split_heads(key))
+        value = self._split_heads(value)
         attended = attention_kernel(
             apply_rotary(query, position_embeddings),
             apply_rotary(key, position_embeddings),
