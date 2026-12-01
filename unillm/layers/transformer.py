@@ -10,6 +10,16 @@ from ..engine.attention import QKVProjection
 from .projection import PackedQKVLinear
 
 
+def _add_rms_norm(hidden, residual, weight, eps):
+    residual = hidden + residual
+    fp32 = residual.float()
+    norm = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
+    return weight * norm.to(residual.dtype), residual
+
+
+_compiled_add_rms_norm = torch.compile(_add_rms_norm, dynamic=True)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, width, eps):
         super().__init__()
@@ -21,6 +31,10 @@ class RMSNorm(nn.Module):
         normalized = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + self.eps).rsqrt()
         return self.weight * normalized.to(hidden.dtype)
 
+    def add_and_normalize(self, hidden, residual):
+        fused = _compiled_add_rms_norm if hidden.is_cuda else _add_rms_norm
+        return fused(hidden, residual, self.weight, self.eps)
+
 
 class RotaryEmbedding(nn.Module):
     def __init__(self, config):
@@ -29,10 +43,22 @@ class RotaryEmbedding(nn.Module):
         self.theta = config.rope_theta
         self.scaling = config.rope_scaling or {}
         self.rope_type = self.scaling.get("rope_type", self.scaling.get("type", "default"))
+        self.use_cache = False
+        self.max_positions = config.max_position_embeddings
+        self.register_buffer("_cosine", None, persistent=False)
+        self.register_buffer("_sine", None, persistent=False)
         if self.rope_type not in {"default", "llama3"}:
             raise ValueError(f"Unsupported RoPE type: {self.rope_type}")
 
     def forward(self, hidden, position_ids):
+        if not self.use_cache:
+            return self._angles(hidden, position_ids)
+        if self._cosine is None:
+            positions = torch.arange(self.max_positions, device=hidden.device)
+            self._cosine, self._sine = self._angles(hidden, positions)
+        return self._cosine[position_ids], self._sine[position_ids]
+
+    def _angles(self, hidden, position_ids):
         # Build frequencies in FP32, including when weights are loaded in BF16.
         pair_indices = torch.arange(0, self.head_dim, 2, device=hidden.device, dtype=torch.float32)
         frequencies = self.theta ** (-pair_indices / self.head_dim)
@@ -79,6 +105,8 @@ class GroupedQueryAttention(nn.Module):
         query_width = config.num_attention_heads * self.head_dim
         kv_width = config.num_key_value_heads * self.head_dim
         self.qkv_projection = QKVProjection(qkv_projection)
+        if self.qkv_projection is QKVProjection.TENSOR_PARALLEL:
+            raise ValueError("load tensor-parallel QKV using an EngineConfig")
         if self.qkv_projection is QKVProjection.PACKED:
             self.qkv_proj = PackedQKVLinear(
                 config.hidden_size, query_width, kv_width, bias=config.attention_bias
@@ -123,3 +151,13 @@ class DecoderLayer(nn.Module):
             self.input_layernorm(hidden), position_embeddings, **attention_kwargs
         )
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
+
+    def forward_fused(self, hidden, residual, position_embeddings, **attention_kwargs):
+        if residual is None:
+            residual = hidden
+            hidden = self.input_layernorm(hidden)
+        else:
+            hidden, residual = self.input_layernorm.add_and_normalize(hidden, residual)
+        hidden = self.self_attn(hidden, position_embeddings, **attention_kwargs)
+        hidden, residual = self.post_attention_layernorm.add_and_normalize(hidden, residual)
+        return self.mlp(hidden), residual

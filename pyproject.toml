@@ -14,6 +14,10 @@ inference = ["torch>=2.6", "safetensors>=0.4.3", "huggingface-hub>=0.30", "trans
 
 [project.scripts]
 uni-llm = "unillm.cli:main"
+uni-llm-web = "unillm.web.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["unillm*"]
+
+[tool.setuptools.package-data]
+"unillm.web" = ["static/*"]

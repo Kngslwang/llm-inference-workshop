@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>UniLLM Inference Lab</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="/" aria-label="UniLLM Inference Lab">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>UniLLM <small>Inference Lab</small></span>
+      </a>
+      <span class="connection" id="connection"><i></i><span>Connecting</span></span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="intro">
+      <div>
+        <h1>Inference playground</h1>
+        <p>Choose a layer combination, run a prompt, and compare performance.</p>
+      </div>
+      <div class="model-badge"><span>Model</span><strong id="modelName">Qwen3-0.6B</strong></div>
+    </div>
+
+    <div class="workspace">
+      <form id="runForm" class="panel controls">
+        <div class="panel-header">
+          <h2>Layer configuration</h2>
+          <button type="button" class="text-button" id="resetButton" disabled>Reset</button>
+        </div>
+        <div class="option-grid" id="selectors"></div>
+        <p class="hint" id="deviceHint"></p>
+        <div class="prompt-control">
+          <label for="prompt">Prompt</label>
+          <textarea id="prompt" name="prompt" required maxlength="12000" rows="4">Explain the difference between prefill and decoding in an LLM inference engine.</textarea>
+        </div>
+        <div class="actions">
+          <label class="limit" for="limit">Max output tokens
+            <input id="limit" name="limit" type="number" min="1" max="256" value="64" required>
+          </label>
+          <button class="run-button" id="runButton" type="submit" disabled>
+            <span class="play" aria-hidden="true"></span><span>Run inference</span>
+          </button>
+        </div>
+      </form>
+
+      <section class="results" aria-label="Inference results">
+        <section class="panel output-panel" aria-labelledby="output-title">
+          <div class="panel-header">
+            <h2 id="output-title">Generated output</h2>
+            <div class="output-actions">
+              <span class="run-status" id="runStatus" role="status">Ready</span>
+              <button type="button" class="text-button" id="copyButton" disabled>Copy</button>
+            </div>
+          </div>
+          <p class="error" id="error" role="alert" hidden></p>
+          <div class="output" id="output" tabindex="0" aria-label="Generated text">
+            <span class="placeholder">Your model’s response will appear here as it generates.</span>
+          </div>
+        </section>
+
+        <section class="panel metrics-panel" aria-labelledby="metrics-title">
+          <div class="panel-header"><h2 id="metrics-title">Performance</h2><span class="subtle">Latest run</span></div>
+          <dl id="metrics" class="metrics"></dl>
+        </section>
+      </section>
+    </div>
+
+    <section class="panel comparison" id="distribution" aria-labelledby="distribution-title" hidden>
+      <div class="panel-header">
+        <h2 id="distribution-title">Latency percentiles</h2>
+        <span class="subtle" id="sampleCount"></span>
+      </div>
+      <div class="table-scroll"><table>
+        <thead><tr>
+          <th scope="col">Metric</th><th scope="col">Samples</th><th scope="col">Mean</th>
+          <th scope="col">P50</th><th scope="col">P90</th><th scope="col">P95</th><th scope="col">P99</th>
+        </tr></thead>
+        <tbody id="distributionRows"></tbody>
+      </table></div>
+      <p class="distribution-note" id="distributionNote"></p>
+    </section>
+
+    <section class="panel comparison" id="comparison" aria-labelledby="comparison-title" hidden>
+      <div class="panel-header"><h2 id="comparison-title">Compare runs</h2><button type="button" class="text-button" id="clearButton">Clear</button></div>
+      <div class="table-scroll"><table>
+        <thead id="historyHead"></thead>
+        <tbody id="history"></tbody>
+      </table></div>
+    </section>
+  </main>
+</body>
+</html>

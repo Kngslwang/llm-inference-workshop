@@ -1,6 +1,8 @@
-"""Compare QKV choices on the single-request greedy generation path."""
+"""Measure layer choices on the greedy generation path."""
 
 import argparse
+from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -8,7 +10,9 @@ from xml.etree import ElementTree
 
 from unillm import EngineConfig
 from unillm.cli import read_config
+from unillm.config import LAYER_CHOICES
 from unillm.engine.attention import QKVProjection
+from unillm.metrics import generation_metrics, percentile
 
 
 def positive_int(value: str) -> int:
@@ -18,93 +22,191 @@ def positive_int(value: str) -> int:
     return number
 
 
-def time_generation(model, input_ids, output_tokens, greedy_tokens):
+def positive_ms(value: str) -> float:
+    number = float(value)
+    if not isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive finite duration in ms")
+    return number
+
+
+def time_generation(generate, device, distributed, torch, input_tokens):
+    if distributed:
+        torch.distributed.barrier()
     start = perf_counter()
-    tokens = greedy_tokens(model, input_ids, output_tokens)
-    next(tokens)
-    first = perf_counter()
-    for _ in tokens:
-        pass
-    return first - start, perf_counter() - start
+    offsets = [(perf_counter() - start) * 1000 for _ in generate()]
+    elapsed = (perf_counter() - start) * 1000
+    if distributed:
+        metrics = torch.tensor([elapsed, *offsets], device=device, dtype=torch.float64)
+        torch.distributed.all_reduce(metrics, op=torch.distributed.ReduceOp.MAX)
+        elapsed, *offsets = metrics.tolist()
+    return generation_metrics(elapsed, offsets, input_tokens)
 
 
-def compare(args) -> None:
-    import torch
-    from transformers import AutoTokenizer
+def print_distribution(samples, batch_size, input_tokens, output_tokens, targets):
+    for label, values in (
+        ("TTFT", [item["ttft_ms"] for item in samples]),
+        ("TPOT", [item["tpot_ms"] for item in samples]),
+        ("ITL", [gap for item in samples for gap in item["itl_ms"]]),
+        ("Server latency", [item["latency_ms"] for item in samples]),
+    ):
+        times = [value for value in values if value is not None]
+        if times:
+            stats = "  ".join(
+                f"P{p}: {percentile(times, p / 100):.2f}" for p in (50, 90, 95, 99)
+            )
+            print(f"  {label:<14} {stats} ms  (n={len(times)})")
+    duration = sum(item["latency_ms"] for item in samples) / 1000
+    requests = len(samples) * batch_size
+    totals = len(samples) * (input_tokens + batch_size * output_tokens)
+    print(f"  Request throughput: {requests / duration:.2f} req/s  "
+          f"Total token throughput: {totals / duration:.2f} tok/s")
+    if targets:
+        passed_batches = sum(
+            all(item[key] is not None and item[key] <= limit for key, limit in targets.items())
+            for item in samples
+        )
+        print(f"  SLO goodput: {passed_batches * batch_size / duration:.2f} req/s  "
+              f"({passed_batches}/{len(samples)} trials met all targets)")
 
-    from unillm.engine.decoding.greedy import (
-        generation_device, greedy_tokens, load_model, validate_token_budget,
-    )
-    from unillm.models.checkpoint import resolve_checkpoint
-    from unillm.models.config import ModelConfig
 
-    request = read_config(args.config)
-    engine = request.engine
-    device = generation_device(engine.device)
-    output_tokens = args.output_tokens or request.max_new_tokens
-    checkpoint = resolve_checkpoint(engine.model_id)
-    config = ModelConfig.from_directory(checkpoint)
-    tokenizer = AutoTokenizer.from_pretrained(engine.model_id)
-    input_ids = tokenizer(args.prompt, return_tensors="pt").input_ids
-    validate_token_budget(input_ids, output_tokens, config)
-    input_ids = input_ids.to(device)
+def benchmark_cases(args, engine, distributed):
+    if args.ablate_layer:
+        baseline = EngineConfig(
+            model_id=engine.model_id, device=engine.device,
+            **{field: values[0] for field, values in LAYER_CHOICES.items()},
+        )
+        cases = [("baseline", baseline)]
+        fields = LAYER_CHOICES if args.ablate_layer == "all" else [args.ablate_layer]
+        parallel_values = {"tensor_parallel", "vocab_parallel", "row_parallel"}
+        for field in fields:
+            for value in LAYER_CHOICES[field][1:]:
+                if args.ablate_layer == "all" and not distributed and value in parallel_values:
+                    continue
+                cases.append((f"{field}={value}", replace(baseline, **{field: value})))
+        return cases
     if args.qkv_projection == "both":
-        choices = tuple(QKVProjection)
+        choices = (QKVProjection.SEPARATE, QKVProjection.PACKED)
     elif args.qkv_projection:
         choices = (QKVProjection(args.qkv_projection),)
     else:
         choices = (engine.qkv_projection,)
+    return [(QKVProjection(choice).value, replace(engine, qkv_projection=choice)) for choice in choices]
+
+
+def compare(args, request, device) -> None:
+    import torch
+
+    from unillm.engine.decoding.greedy import (
+        greedy_batch, greedy_tokens, load_model, validate_token_budget,
+    )
+    from unillm.engine.parallelism.runtime import is_primary
+    from unillm.models.checkpoint import resolve_checkpoint
+    from unillm.models.config import ModelConfig
+    from unillm.utils.tokenizer import load_tokenizer
+
+    engine = request.engine
+    output_tokens = args.output_tokens or request.max_new_tokens
+    checkpoint = resolve_checkpoint(engine.model_id)
+    config = ModelConfig.from_directory(checkpoint)
+    tokenizer = load_tokenizer(engine.model_id)
+    prompts = [args.prompt, *args.extra_prompt]
+    sequences = []
+    for prompt in prompts:
+        input_ids = tokenizer(prompt, return_tensors="pt").input_ids
+        validate_token_budget(input_ids, output_tokens, config)
+        sequences.append(input_ids[0].to(device))
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id or 0
+    distributed = torch.distributed.is_initialized()
+    cases = benchmark_cases(args, engine, distributed)
+    input_tokens = sum(tokens.numel() for tokens in sequences)
+    targets = {
+        key: value for key, value in (
+            ("ttft_ms", args.slo_ttft_ms), ("tpot_ms", args.slo_tpot_ms),
+            ("latency_ms", args.slo_latency_ms),
+        ) if value is not None
+    }
 
     hardware = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
-    print(f"{engine.model_id} on {hardware} | {input_ids.size(1)} input tokens | "
-          f"{output_tokens} output tokens | {args.runs} timed runs")
-    print(f"{'QKV':<10} {'TTFT (ms)':>11} {'TPOT (ms)':>11} "
-          f"{'Total (ms)':>12} {'Output tok/s':>14}")
-    for choice in choices:
-        model = load_model(checkpoint, config, device, choice)
+    if is_primary():
+        world_size = torch.distributed.get_world_size() if distributed else 1
+        lengths = ", ".join(str(tokens.numel()) for tokens in sequences)
+        print(f"{engine.model_id} | {world_size} × {hardware} | input lengths [{lengths}] | "
+              f"{output_tokens} output tokens/request | {args.runs} timed runs", flush=True)
+        if args.ablate_layer == "all" and not distributed:
+            print("Tensor-parallel rows require a torchrun launch with at least two ranks.")
+        print(f"{'Selection':<35} {'TTFT (ms)':>11} {'TPOT (ms)':>11} "
+              f"{'Total (ms)':>12} {'Output tok/s':>14}", flush=True)
+    for name, options in cases:
+        model = load_model(checkpoint, config, device, options)
+
+        def generate():
+            packed = options.input_layout == "packed"
+            if len(sequences) == 1:
+                return greedy_tokens(model, sequences[0].unsqueeze(0), output_tokens, packed=packed)
+            return greedy_batch(model, sequences, output_tokens, packed=packed, pad_id=pad_id)
+
         with torch.inference_mode():
             for _ in range(args.warmup):
-                time_generation(model, input_ids, output_tokens, greedy_tokens)
+                time_generation(generate, device, distributed, torch, input_tokens)
             samples = [
-                time_generation(model, input_ids, output_tokens, greedy_tokens)
+                time_generation(generate, device, distributed, torch, input_tokens)
                 for _ in range(args.runs)
             ]
         del model
-        ttft = median(first for first, _ in samples) * 1000
-        total = median(elapsed for _, elapsed in samples) * 1000
-        throughput = median(output_tokens / elapsed for _, elapsed in samples)
+        ttft = median(item["ttft_ms"] for item in samples)
+        total = median(item["latency_ms"] for item in samples)
+        throughput = len(sequences) * median(item["throughput"] for item in samples)
         tpot = "n/a"
         if output_tokens > 1:
-            decode_ms = median(elapsed - first for first, elapsed in samples) * 1000
-            tpot = f"{decode_ms / (output_tokens - 1):.2f}"
-        print(f"{choice.value:<10} {ttft:>11.2f} {tpot:>11} {total:>12.2f} {throughput:>14.2f}")
+            tpot = f"{median(item['tpot_ms'] for item in samples):.2f}"
+        if is_primary():
+            print(f"{name:<35} {ttft:>11.2f} {tpot:>11} {total:>12.2f} {throughput:>14.2f}",
+                  flush=True)
+            if args.detailed or targets:
+                print_distribution(samples, len(sequences), input_tokens, output_tokens, targets)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="XML config for timed generation")
     parser.add_argument("--prompt", help="Prompt to tokenize and benchmark")
-    parser.add_argument("--qkv-projection", choices=["separate", "packed", "both"],
-                        help="Override the XML selection or compare both paths")
+    parser.add_argument("--extra-prompt", action="append", default=[],
+                        help="Add a request to the timed batch. Repeat for unequal prompt lengths.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--qkv-projection", choices=[*LAYER_CHOICES["qkv_projection"], "both"],
+                           help="Override the XML choice or compare separate and packed")
+    selection.add_argument("--ablate-layer", choices=["all", *LAYER_CHOICES],
+                           help="Compare the default baseline with one layer changed at a time")
     parser.add_argument("--warmup", type=positive_int, default=2)
     parser.add_argument("--runs", type=positive_int, default=5)
+    parser.add_argument("--detailed", action="store_true", help="Print P50/P90/P95/P99, request and total token throughput")
+    parser.add_argument("--slo-ttft-ms", type=positive_ms, help="Maximum TTFT for goodput")
+    parser.add_argument("--slo-tpot-ms", type=positive_ms, help="Maximum TPOT for goodput")
+    parser.add_argument("--slo-latency-ms", type=positive_ms, help="Maximum server latency for goodput")
     parser.add_argument("--output-tokens", type=positive_int)
     parser.add_argument("--batch-size", type=positive_int, default=1, help="Preview batch size")
     parser.add_argument("--input-tokens", type=positive_int, help="Preview prompt length")
     args = parser.parse_args()
 
     if args.config:
-        if not args.prompt or not args.prompt.strip():
+        if not args.prompt or any(not prompt.strip() for prompt in [args.prompt, *args.extra_prompt]):
             parser.error("--config requires a non-empty --prompt")
         if args.batch_size != 1 or args.input_tokens is not None:
-            parser.error("timed runs use one request and measure the tokenized --prompt")
+            parser.error("timed runs use --prompt and --extra-prompt to define the batch")
         try:
-            compare(args)
+            from unillm.engine.parallelism.runtime import inference_device
+
+            request = read_config(args.config)
+            with inference_device(request.engine.device) as device:
+                compare(args, request, device)
         except (ImportError, OSError, ElementTree.ParseError, ValueError, RuntimeError) as error:
             parser.exit(1, f"bench.py: {error}\n")
         return
-    if args.prompt is not None or args.qkv_projection is not None:
-        parser.error("--prompt and --qkv-projection require --config")
+    if (args.prompt is not None or args.extra_prompt or args.qkv_projection or args.ablate_layer
+            or args.detailed or args.slo_ttft_ms or args.slo_tpot_ms or args.slo_latency_ms):
+        parser.error("timed benchmark options require --config")
     config = EngineConfig()
     print(f"Benchmark preview for {config.model_id} on {config.device}")
     print(f"Batch size: {args.batch_size}")

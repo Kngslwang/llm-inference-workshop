@@ -4,8 +4,8 @@ UniLLM is a scaffold for a configurable GPU inference engine targeting
 [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B). `EngineConfig` defines
 the model, device, and component choices.
 The repository includes runnable PyTorch model implementations, a single-prompt
-generation CLI, and a timed QKV comparison. Engine scheduling and batched
-benchmarking are future work.
+generation CLI, a browser-based inference playground, and timed layer
+ablations. Engine scheduling is future work.
 
 ```text
 unillm/
@@ -33,23 +33,24 @@ example.py
 
 ### Model layers
 
-| Stage | Runnable today | Planned alternatives |
+| XML selection | Baseline | Other runnable choices |
 | --- | --- | --- |
-| Input layout | Dense token IDs with optional padding mask | Packed token IDs with sequence boundaries |
-| Token embedding | `nn.Embedding` | `VocabParallelEmbedding` |
-| QKV projection | Separate Q, K, V (`separate`) or one packed linear (`packed`) | Tensor-parallel `QKVParallelLinear` |
-| QK normalization and RoPE | Qwen3 QK RMSNorm and rotary embeddings | |
-| Attention | Standard causal attention | FlashAttention, paged attention |
-| Output projection | `nn.Linear` | `RowParallelLinear` |
-| Residual and RMSNorm | Separate residual add and RMSNorm | Fused add and RMSNorm |
-| SwiGLU MLP | Separate gate and up projections | Packed gate and up projections, tensor-parallel SwiGLU |
-| Final RMSNorm | RMSNorm | |
-| LM head | Dense vocabulary projection | `ParallelLMHead` |
+| `input_layout` | `dense` | `packed` token IDs with per-request boundaries |
+| `embedding` | `dense` (`nn.Embedding`) | `vocab_parallel` |
+| `qkv_projection` | `separate` | `packed`, `tensor_parallel` |
+| `rope` | `standard` | `cached` sine and cosine tables |
+| `output_projection` | `dense` (`nn.Linear`) | `row_parallel` |
+| `residual_norm` | `separate` | `fused` add and RMSNorm on CUDA |
+| `mlp` | `separate` gate and up | `packed`, `tensor_parallel` SwiGLU |
+| `lm_head` | `dense` vocabulary projection | `vocab_parallel` |
 
-Set `<qkv_projection>separate</qkv_projection>` or
-`<qkv_projection>packed</qkv_projection>` in [`configs/qwen3.xml`](configs/qwen3.xml).
-Both paths load the same checkpoint. The [layer comparison](docs/module-selections.md)
-links the original implementations and includes the latency and throughput benchmark.
+QK RMSNorm and final RMSNorm are shared. The fused residual path can combine
+the last residual add with final RMSNorm. All choices use standard causal
+attention and contiguous KV. Edit [`configs/qwen3.xml`](configs/qwen3.xml) to
+choose a variant. Parallel choices require a multi-rank `torchrun` launch.
+The [layer comparison](docs/module-selections.md) links the upstream
+implementations. See the [ablation command and results](docs/module-selections.md#run-layer-ablations)
+for Qwen3-0.6B latency and throughput with one selection changed at a time.
 
 ### Engine components
 
@@ -61,7 +62,7 @@ links the original implementations and includes the latency and throughput bench
 | Attention backend | Standard causal attention | FlashAttention, paged attention |
 | Decoding | Greedy autoregressive decoding | Sampling, speculative decoding with EAGLE, Medusa, DFlash, or tree speculation |
 | Compression | Model and KV cache in floating point | Weight quantization and KV cache quantization as independent choices |
-| Parallelism | Single GPU | Tensor, pipeline, expert, and sequence/context parallelism |
+| Parallelism | Single GPU and layer-level tensor parallelism | Pipeline, expert, and sequence/context parallelism |
 
 In the planned runtime, the scheduler groups requests for prefill and decode.
 The prefix system checks for reusable KV states, and the KV cache manager
@@ -134,11 +135,76 @@ it does not apply a chat template.
 
 The XML accepts `model_id` (a Qwen3 or text Llama repository ID or local
 checkpoint directory), `device` (the sample uses `cuda`, with `cpu` also
-available), `max_new_tokens` (a positive integer), and `qkv_projection`
-(`separate` or `packed`). The included config selects separate QKV for
-Qwen3-0.6B on CUDA with up to 64 generated tokens. See
-[layer selections](docs/module-selections.md) for the model layers and
-[benchmark command](docs/module-selections.md#qkv-comparison-metrics).
+available), `max_new_tokens` (a positive integer), and the
+[layer selections](#model-layers). The included config selects packed QKV
+and otherwise keeps the dense baseline for Qwen3-0.6B on CUDA with up to 64
+generated tokens. See the [single-GPU tuning results](docs/module-selections.md#single-gpu-default)
+for the comparison. If you select
+a sharded layer, launch with `torchrun --standalone --nproc-per-node=2
+--module unillm.cli` followed by the same CLI arguments.
+
+## Inference playground
+
+Install the inference dependencies and start the local web server on the
+machine running the model.
+
+```bash
+python -m pip install -e '.[inference]'
+python -m unillm.web --config configs/qwen3.xml
+```
+
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). For a remote GPU machine,
+forward port 8765 over SSH, for example with
+`ssh -L 8765:127.0.0.1:8765 user@gpu-host`. To enable the tensor-parallel
+choices on two GPUs, start the server with:
+
+```bash
+torchrun --standalone --nproc-per-node=2 --module unillm.web --config configs/qwen3.xml
+```
+
+On hosts where NCCL peer traffic stalls, prefix that command with
+`NCCL_P2P_DISABLE=1`. Change the eight layer selections, run a prompt,
+and compare the latest eight completed runs. The page keeps up to 200
+measurements in memory for percentile summaries. Refreshing the page
+clears them.
+
+The playground applies the checkpoint's chat template when it provides one.
+For Qwen3 it requests a direct answer with thinking mode disabled. The CLI
+and benchmark continue to use raw prompts.
+
+| Metric | What it measures |
+| --- | --- |
+| Output and total token throughput | Generated tokens per second and prompt-plus-output tokens per second, including prefill |
+| End-to-end latency | Browser request start to receiving the final output and metrics |
+| Server latency | Wall-clock generation time, excluding model loading and tokenization |
+| TTFT and TTST | Server time to the first and second output tokens |
+| TPOT | Mean time per output token after the first, computed per request |
+| ITL | Individual gaps between consecutive output tokens |
+| TTOF | Browser time from clicking Run to the first visible text, including model loading when needed |
+| Peak memory | Peak PyTorch-allocated GPU memory during generation, summed across active devices |
+| Mean memory | Time-weighted PyTorch-allocated GPU memory sampled every 20 ms, summed across active devices |
+
+The latency table reports mean, P50, P90, P95, and P99 for matching prompts,
+output limits, layer selections, and model-load states. Request latency,
+TTFT, and TPOT use one sample per completed request. ITL uses per-token
+gaps. Request P99 is exploratory below 100 observations. The serial
+request rate excludes the idle time between clicks. This playground does
+not simulate concurrent serving load.
+[vLLM benchmark metric conventions](https://docs.vllm.ai/en/stable/cli/bench/serve/)
+
+Both memory metrics include the resident model weights and are unavailable
+for CPU runs. Use `--model` to point the web server at a different supported
+checkpoint or `--device cpu` to run without a GPU.
+
+For repeatable in-process measurements, use `bench.py --detailed` to show
+P50/P90/P95/P99 and request throughput. Optional SLO thresholds report goodput,
+counting only requests that meet all the supplied thresholds.
+
+```bash
+python bench.py --config configs/qwen3.xml --prompt "The capital of France is" \
+  --output-tokens 32 --warmup 3 --runs 100 --detailed \
+  --slo-ttft-ms 50 --slo-tpot-ms 20
+```
 
 ## TODO
 
@@ -155,8 +221,8 @@ Qwen3-0.6B on CUDA with up to 64 generated tokens. See
   and rejects unsupported combinations.
 - [x] Add single-prompt greedy generation with EOS stopping and an XML-driven CLI.
 - [ ] Add sampling and connect the generation loop to `chat.py`.
-- [x] Time single-request generation for separate and packed QKV in `bench.py`.
-- [ ] Measure peak GPU memory and benchmark batched workloads.
+- [x] Time separate and packed QKV and other layer variants in `bench.py`.
+- [ ] Measure peak GPU memory and benchmark scheduler-managed workloads.
 
 ### Batching, cache, and attention
 
@@ -175,8 +241,9 @@ Qwen3-0.6B on CUDA with up to 64 generated tokens. See
   cache rollback. Add EAGLE, Medusa, DFlash, and tree speculation incrementally.
 - [ ] Add weight and KV cache quantization independently. Measure their
   effects on output quality, throughput, and GPU memory.
-- [ ] Add tensor and pipeline parallelism, then explore sequence/context
-  parallelism and expert parallelism for a future mixture-of-experts model.
+- [x] Add layer-level tensor parallelism for embedding, QKV, output projection,
+  SwiGLU, and LM head.
+- [ ] Add pipeline parallelism, then explore sequence/context and expert parallelism.
 
 ## Try the scaffold
 

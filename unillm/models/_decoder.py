@@ -79,6 +79,7 @@ class DecoderModel(DecoderModule):
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config)
+        self.fuse_residual_norm = False
         self.apply(self._init_weights)
 
     def get_input_embeddings(self):
@@ -110,16 +111,22 @@ class DecoderModel(DecoderModule):
 
         hidden = self.embed_tokens(input_ids)
         position_embeddings = self.rotary_emb(hidden, position_ids)
-        for layer in self.layers:
-            hidden = layer(
-                hidden, position_embeddings,
-                attention_kernel=attention_kernel, cache=cache,
-                cache_position=cache_position, attention_mask=attention_mask,
-                metadata=attention_metadata,
-            )
-        return DecoderOutput(
-            last_hidden_state=self.norm(hidden), past_key_values=cache
+        attention_kwargs = dict(
+            attention_kernel=attention_kernel, cache=cache,
+            cache_position=cache_position, attention_mask=attention_mask, metadata=attention_metadata,
         )
+        if self.fuse_residual_norm:
+            residual = None
+            for layer in self.layers:
+                hidden, residual = layer.forward_fused(
+                    hidden, residual, position_embeddings, **attention_kwargs
+                )
+            hidden, _ = self.norm.add_and_normalize(hidden, residual)
+        else:
+            for layer in self.layers:
+                hidden = layer(hidden, position_embeddings, **attention_kwargs)
+            hidden = self.norm(hidden)
+        return DecoderOutput(last_hidden_state=hidden, past_key_values=cache)
 
 
 class DecoderForCausalLM(DecoderModule):
@@ -150,6 +157,48 @@ class DecoderForCausalLM(DecoderModule):
 
     def compute_logits(self, hidden):
         return self.lm_head(hidden)
+
+    def forward_packed(self, sequences, *, past_key_values=None):
+        """Return one next-token logit row per unpadded token sequence."""
+        lengths = tuple(tokens.numel() for tokens in sequences)
+        if not lengths or any(tokens.ndim != 1 or tokens.numel() == 0 for tokens in sequences):
+            raise ValueError("packed inputs must contain non-empty 1-D sequences")
+        caches = past_key_values
+        if caches is None:
+            caches = tuple(ContiguousKVCache() for _ in lengths)
+        if len(caches) != len(lengths):
+            raise ValueError("packed inputs require one KV cache per sequence")
+
+        input_ids = torch.cat(sequences).unsqueeze(0)
+        device = input_ids.device
+        positions = []
+        last_indices = []
+        end = 0
+        for length, cache in zip(lengths, caches):
+            start = cache.get_seq_length()
+            positions.append(torch.arange(start, start + length, device=device))
+            end += length
+            last_indices.append(end - 1)
+        position_ids = torch.cat(positions)
+
+        def attend(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
+            parts = zip(
+                query.split(lengths, dim=-2), key.split(lengths, dim=-2),
+                value.split(lengths, dim=-2), cache, positions,
+            )
+            return torch.cat([
+                standard_attention(q, k, v, layer_idx=layer_idx, cache=seq_cache,
+                                   cache_position=pos, scale=scale, attention_mask=None, metadata=None)
+                for q, k, v, seq_cache, pos in parts
+            ], dim=-2)
+
+        output = self.model(
+            input_ids, past_key_values=caches, use_cache=True, cache_position=position_ids,
+            attention_kernel=attend,
+        )
+        indices = torch.tensor(last_indices, device=device)
+        hidden = output.last_hidden_state[0].index_select(0, indices).unsqueeze(1)
+        return CausalLMOutput(logits=self.compute_logits(hidden), past_key_values=caches)
 
     def forward(self, input_ids, *, logits_to_keep: int = 0, **model_kwargs):
         """Return logits for all tokens or just the last requested positions."""

@@ -2,6 +2,13 @@
 <uni-llm>
     <model_id>Qwen/Qwen3-0.6B</model_id>
     <device>cuda</device>
-    <qkv_projection>separate</qkv_projection>
+    <input_layout>dense</input_layout>
+    <embedding>dense</embedding>
+    <qkv_projection>packed</qkv_projection>
+    <rope>standard</rope>
+    <output_projection>dense</output_projection>
+    <residual_norm>separate</residual_norm>
+    <mlp>separate</mlp>
+    <lm_head>dense</lm_head>
     <max_new_tokens>64</max_new_tokens>
 </uni-llm>

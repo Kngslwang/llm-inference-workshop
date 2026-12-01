@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
 
-from .config import EngineConfig
+from .config import EngineConfig, LAYER_CHOICES
 from .engine.attention import QKVProjection
 
 
@@ -20,7 +20,7 @@ def read_config(path: Path) -> GenerationRequest:
     if root.tag != "uni-llm" or root.attrib or (root.text or "").strip():
         raise ValueError("expected a <uni-llm> root with settings as child elements")
 
-    fields = {"model_id", "device", "max_new_tokens", "qkv_projection"}
+    fields = {"model_id", "device", "max_new_tokens", *LAYER_CHOICES}
     settings = {}
     for child in root:
         if child.tag not in fields:
@@ -39,10 +39,9 @@ def read_config(path: Path) -> GenerationRequest:
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens must be a positive integer")
     if "qkv_projection" in settings:
-        try:
-            settings["qkv_projection"] = QKVProjection(settings["qkv_projection"])
-        except ValueError:
-            raise ValueError("qkv_projection must be separate or packed") from None
+        value = settings["qkv_projection"]
+        if value in LAYER_CHOICES["qkv_projection"]:
+            settings["qkv_projection"] = QKVProjection(value)
     return GenerationRequest(EngineConfig(**settings), max_new_tokens)
 
 
@@ -62,17 +61,20 @@ def main(argv=None) -> int:
 
     try:
         from .engine.decoding.greedy import complete
+        from .engine.parallelism.runtime import inference_device, is_primary
     except ImportError as error:
         parser.exit(
             1, f"uni-llm: install inference dependencies with pip install '.[inference]' ({error})\n"
         )
 
     try:
-        output = complete(request.engine, args.prompt, request.max_new_tokens)
-        if args.out in ("", "-"):
-            print(output)
-        else:
-            Path(args.out).write_text(output, encoding="utf-8")
+        with inference_device(request.engine.device) as device:
+            output = complete(request.engine, args.prompt, request.max_new_tokens, device=device)
+            if is_primary():
+                if args.out in ("", "-"):
+                    print(output)
+                else:
+                    Path(args.out).write_text(output, encoding="utf-8")
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"uni-llm: {error}\n")
     return 0
