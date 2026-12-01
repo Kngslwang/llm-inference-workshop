@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+
+# Local model artifacts and benchmark output
+/checkpoints/
+/model_weights/
+/outputs/
+*.safetensors
+*.pt
+*.pth

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<uni-llm>
+    <model_id>Qwen/Qwen3-0.6B</model_id>
+    <device>cuda</device>
+    <max_new_tokens>64</max_new_tokens>
+</uni-llm>
