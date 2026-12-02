@@ -85,7 +85,7 @@ eager attention and the rest of the decoder. A follow-up ablation changed
 only QKV on the fully optimized stack. Packed QKV reached **763.06 tok/s**
 with **2.18 ms TPOT P50**. Separate QKV reached **691.70 tok/s** with
 **2.44 ms TPOT P50**, and the repeat gave **690.90 tok/s**. The effect
-depends on the surrounding implementation. [Optimized-stack QKV ablation](../README.md#layer-ablation-with-cuda-graphs)
+depends on the surrounding implementation. [Optimized-stack QKV ablation](benchmarks.md#layer-ablation-with-cuda-graphs)
 
 ## 3. FlashAttention removed much of the eager attention work
 
@@ -105,8 +105,8 @@ separate per-request SDPA ablation changed median time by less than 0.2 ms.
 That points to attention execution and dispatch as the immediate costs,
 while in-place KV becomes important for giving CUDA graph replay stable
 storage. The separate blockwise paged implementation loops over blocks
-with PyTorch operations and was slower on this workload. [Decode profile](../README.md#unillm-decode-profile)
-· [Attention and KV ablation](../README.md#nano-vllm-module-ablation)
+with PyTorch operations and was slower on this workload. [Decode profile](benchmarks.md#unillm-decode-profile)
+· [Attention and KV ablation](benchmarks.md#nano-vllm-module-ablation)
 · [Blockwise paged attention](../unillm/engine/attention/online.py#L46)
 
 ## 4. Batched attention and CUDA graph replay changed the hot loop
@@ -140,7 +140,7 @@ Disabling it raised median engine decode time from **2.51 ms to 13.48 ms**.
 The replay path used **10 direct host kernel launches and one CUDA graph
 launch** per step. The eager path used **401 direct launches**.
 The graph still executes its captured GPU kernels.
-[Engine-step profiler results](../README.md#decode-trace-for-the-fastest-unillm-selection)
+[Engine-step profiler results](benchmarks.md#decode-trace-for-the-fastest-unillm-selection)
 · [Nano-vLLM replay source](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py#L195)
 
 ## 5. Layer fusion reduced the GPU work inside each replay
@@ -163,7 +163,7 @@ added together. [RMSNorm](../unillm/layers/transformer.py#L13)
 · [RoPE compilation](../unillm/layers/transformer.py#L89)
 · [Fused residual flow](../unillm/layers/transformer.py#L168)
 · [Packed SwiGLU](../unillm/layers/variants.py#L22)
-· [Layer ablation results](../README.md#layer-ablation-with-cuda-graphs)
+· [Layer ablation results](benchmarks.md#layer-ablation-with-cuda-graphs)
 
 ## 6. Memory is a separate result
 
@@ -176,7 +176,7 @@ peak VRAM was **1,927 MiB for UniLLM**, **1,939 MiB for Nano-vLLM**,
 **2,630 MiB for SGLang**, and **2,003 MiB for vLLM**. Those totals also
 include weights and runtime buffers. [Matched preset](../configs/qwen3-graph-matched.xml#L12)
 · [Capacity settings](../unillm/serving_bench.py#L206)
-· [Matched benchmark results](../README.md#compare-with-matched-cache-capacity)
+· [Matched benchmark results](benchmarks.md#compare-with-matched-cache-capacity)
 
 ## Ablation from the optimized preset
 
@@ -270,7 +270,7 @@ residual normalization, packed SwiGLU, and batched graph decode. The first
 run for a new shape can include compilation and graph capture. The
 playground exposes the individual layer switches. [Optimized XML](../configs/qwen3-graph-optimized.xml#L5)
 · [Layer configuration](../unillm/layers/variants.py#L61)
-· [FlashAttention setup](../README.md#batched-cuda-graph-decoding)
+· [FlashAttention setup](configuration.md#batched-cuda-graph-decoding)
 
 The separate-QKV preset keeps the same settings for every other layer.
 [Separate-QKV XML](../configs/qwen3-graph-separate-qkv.xml#L6)

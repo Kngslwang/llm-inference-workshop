@@ -22,7 +22,7 @@ attention path uses the selected RoPE implementation. The compiled routes
 run on CUDA. CPU execution uses the eager operations. With
 `cached-qk-fused`, `rms_norm` still selects the standalone normalization
 implementation elsewhere in the model. [Layer configuration](../unillm/layers/variants.py#L61)
-· [Engine compatibility](../README.md#engine-components)
+· [Engine compatibility](configuration.md#engine-components)
 · [Other layer selections](module-selections.md)
 
 ## Use in the playground and CLI
