@@ -1,45 +1,62 @@
 """Stream local model output and collect generation metrics."""
 
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from statistics import mean
 from threading import Event, Thread
 from time import perf_counter
 
 import torch
 import torch.distributed as dist
 
-from ..config import LAYER_CHOICES
-from ..engine.decoding.greedy import greedy_tokens, load_model, validate_token_budget
-from ..metrics import generation_metrics
+from ..config import ENGINE_CHOICES, LAYER_CHOICES
+from ..engine.decoding.greedy import load_model, validate_token_budget
+from ..engine.runner import InferenceEngine, PARALLEL_LAYER_VALUES
+from ..metrics import generation_metrics, percentile
+from ..models import QWEN3_0_6B
 from ..models.checkpoint import resolve_checkpoint
 from ..models.config import ModelConfig
 from ..utils.tokenizer import encode_chat_prompt, load_tokenizer
 
 
-PARALLEL_VALUES = {"tensor_parallel", "vocab_parallel", "row_parallel"}
+SELECTIONS = {**LAYER_CHOICES, **ENGINE_CHOICES}
+QUANTIZATION_FIELDS = ("weight_quantization", "kv_cache_quantization")
 MAX_PROMPT_TOKENS = 2048
 MAX_NEW_TOKENS = 256
+MAX_PROMPTS = 8
+
+
+@dataclass
+class PromptRun:
+    index: int
+    input_tokens: int
+    output: list = field(default_factory=list)
+    times: list = field(default_factory=list)
+    text: str = ""
+    finished_ms: float = 0
+    reused_tokens: int = 0
 
 
 class GpuMemory:
     """Measure peak allocated bytes and sample mean allocated bytes over time."""
 
-    def __init__(self, device):
-        self.device = device
+    def __init__(self, devices):
+        self.devices = tuple(device for device in dict.fromkeys(devices) if device.type == "cuda")
         self.samples = []
         self.stop = Event()
         self.thread = None
 
     def sample(self):
-        self.samples.append((perf_counter(), torch.cuda.memory_allocated(self.device)))
+        self.samples.append((perf_counter(), sum(torch.cuda.memory_allocated(device) for device in self.devices)))
 
     def collect(self):
         while not self.stop.wait(0.02):
             self.sample()
 
     def __enter__(self):
-        if self.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(self.device)
+        if self.devices:
+            for device in self.devices:
+                torch.cuda.reset_peak_memory_stats(device)
             self.sample()
             self.thread = Thread(target=self.collect, daemon=True)
             self.thread.start()
@@ -49,7 +66,7 @@ class GpuMemory:
         if self.thread is not None:
             self.stop.set()
             self.thread.join()
-            self.peak = torch.cuda.max_memory_allocated(self.device)
+            self.peak = sum(torch.cuda.max_memory_allocated(device) for device in self.devices)
             start = self.samples[0][0]
             end = perf_counter()
             allocation_time = sum(
@@ -62,10 +79,13 @@ class GpuMemory:
 
 
 class InferenceService:
-    def __init__(self, engine, device):
+    def __init__(self, engine, device, *, default_max_new_tokens=64):
         self.engine = engine
         self.device = device
+        self.cuda_devices = torch.cuda.device_count() if self.device.type == "cuda" else 0
+        self.hardware = torch.cuda.get_device_name(self.device) if self.cuda_devices else "CPU"
         self.ranks = dist.get_world_size() if dist.is_initialized() else 1
+        self.default_max_new_tokens = min(default_max_new_tokens, MAX_NEW_TOKENS)
         # An idle worker waits on the CPU. Use GPU collectives only for inference.
         self.command_group = dist.new_group(backend="gloo") if self.ranks > 1 else None
         self.checkpoint = None
@@ -73,59 +93,113 @@ class InferenceService:
         self.tokenizer = None
         self.model = None
         self.model_key = None
+        self.runner = None
 
     def describe(self):
+        defaults = {name: getattr(self.engine, name) for name in SELECTIONS if name not in QUANTIZATION_FIELDS}
+        defaults.update({name: getattr(self.engine.compression, name) or "none" for name in QUANTIZATION_FIELDS})
         return {
             "model": self.engine.model_id,
-            "device": (torch.cuda.get_device_name(self.device)
-                       if self.device.type == "cuda" else "CPU"),
+            "device": self.hardware,
             "ranks": self.ranks,
+            "cuda_devices": self.cuda_devices,
+            "expert_compatible": (self.config.model_type == "qwen3_moe" if self.config is not None else
+                                  False if self.engine.model_id == QWEN3_0_6B else None),
             "max_new_tokens": MAX_NEW_TOKENS,
+            "default_max_new_tokens": self.default_max_new_tokens,
             "max_prompt_tokens": MAX_PROMPT_TOKENS,
-            "options": LAYER_CHOICES,
-            "defaults": {name: getattr(self.engine, name) for name in LAYER_CHOICES},
-            "parallel_values": sorted(PARALLEL_VALUES),
+            "max_prompts": MAX_PROMPTS,
+            "batch_slots": self.engine.max_batch_size,
+            "engine_limits": {name: getattr(self.engine, name) for name in (
+                "max_batch_size", "max_step_tokens", "prefill_chunk_size",
+                "page_size", "max_cache_pages", "prefix_cache_entries",
+            )},
+            "accepts_token_ids": True,
+            "options": SELECTIONS,
+            "defaults": defaults,
+            "parallel_values": sorted(PARALLEL_LAYER_VALUES),
         }
+
+    @staticmethod
+    def prompts(job):
+        return job.get("prompts", [job.get("prompt")])
 
     def validate(self, job):
         if not isinstance(job, dict):
             raise ValueError("Expected a JSON object.")
-        prompt = job.get("prompt")
+        token_ids = job.get("prompt_token_ids")
         limit = job.get("max_new_tokens")
         selections = job.get("selections")
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("Enter a prompt to run inference.")
-        if len(prompt) > 12000:
-            raise ValueError("The prompt is limited to 12,000 characters.")
+        if token_ids is not None:
+            if "prompt" in job or "prompts" in job:
+                raise ValueError("Send text prompts or token IDs.")
+            if not isinstance(token_ids, list) or not 1 <= len(token_ids) <= MAX_PROMPTS:
+                raise ValueError(f"Send between 1 and {MAX_PROMPTS} token sequences.")
+            if any(not isinstance(row, list) or not 1 <= len(row) <= MAX_PROMPT_TOKENS
+                   or any(type(token) is not int or not 0 <= token < 2**31 for token in row)
+                   for row in token_ids):
+                raise ValueError("Each token sequence must contain valid integer input IDs.")
+            if type(job.get("ignore_eos", False)) is not bool:
+                raise ValueError("ignore_eos must be a boolean.")
+        else:
+            prompts = self.prompts(job)
+            if not isinstance(prompts, list) or not 1 <= len(prompts) <= MAX_PROMPTS:
+                raise ValueError(f"Send between 1 and {MAX_PROMPTS} prompts.")
+            if any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompts):
+                raise ValueError("Each prompt must contain text.")
+            if any(len(prompt) > 12000 for prompt in prompts):
+                raise ValueError("Each prompt is limited to 12,000 characters.")
+            if "ignore_eos" in job:
+                raise ValueError("ignore_eos is available for tokenized benchmark requests.")
         if type(limit) is not int or not 1 <= limit <= MAX_NEW_TOKENS:
             raise ValueError(f"Output tokens must be between 1 and {MAX_NEW_TOKENS}.")
-        if not isinstance(selections, dict) or selections.keys() - LAYER_CHOICES.keys():
-            raise ValueError("Unknown layer selection.")
-        options = replace(self.engine, **selections)
-        if self.is_parallel(options) and self.ranks < 2:
-            raise ValueError("Tensor-parallel options require a multi-GPU torchrun launch.")
-        return options
-
-    @staticmethod
-    def is_parallel(options):
-        return any(getattr(options, name) in PARALLEL_VALUES for name in LAYER_CHOICES)
+        if not isinstance(selections, dict) or selections.keys() - SELECTIONS.keys():
+            raise ValueError("Unknown engine or layer selection.")
+        settings = dict(selections)
+        for name, value in settings.items():
+            if not isinstance(value, str) or value not in SELECTIONS[name]:
+                raise ValueError(f"{name} must be one of: {', '.join(SELECTIONS[name])}")
+        quantization = {name: settings.pop(name) for name in QUANTIZATION_FIELDS if name in settings}
+        compression = replace(self.engine.compression, **{
+            name: None if value == "none" else value for name, value in quantization.items()
+        })
+        options = replace(self.engine, compression=compression, **settings)
+        InferenceEngine.validate(options, self.device)
+        if options.parallelism == "expert" and self.engine.model_id == QWEN3_0_6B:
+            raise ValueError("Expert parallelism requires a Qwen3 MoE checkpoint.")
+        return InferenceEngine.effective_options(options)
 
     def device_context(self):
         return torch.cuda.device(self.device) if self.device.type == "cuda" else nullcontext()
 
-    def prepare(self, job, options, emit):
+    def prepare(self, job, options, emit, runs):
         if self.checkpoint is None:
             self.checkpoint = resolve_checkpoint(options.model_id)
         if self.config is None:
             self.config = ModelConfig.from_directory(self.checkpoint)
         if self.tokenizer is None:
             self.tokenizer = load_tokenizer(options.model_id)
-        ids = encode_chat_prompt(self.tokenizer, job["prompt"], self.config.model_type)
-        if ids.size(1) > MAX_PROMPT_TOKENS:
-            raise ValueError(f"The prompt exceeds the {MAX_PROMPT_TOKENS}-token UI limit.")
-        validate_token_budget(ids, job["max_new_tokens"], self.config)
-        key = tuple(getattr(options, name) for name in LAYER_CHOICES if name != "input_layout")
+        token_ids = job.get("prompt_token_ids")
+        if token_ids is None:
+            token_rows = [encode_chat_prompt(self.tokenizer, prompt, self.config.model_type)
+                          for prompt in self.prompts(job)]
+        else:
+            if any(token >= self.config.vocab_size for row in token_ids for token in row):
+                raise ValueError("An input token is outside the checkpoint vocabulary.")
+            token_rows = [torch.tensor([row], dtype=torch.long) for row in token_ids]
+        for index, ids in enumerate(token_rows, 1):
+            if ids.size(1) > MAX_PROMPT_TOKENS:
+                raise ValueError(f"Prompt {index} exceeds the {MAX_PROMPT_TOKENS}-token UI limit.")
+            validate_token_budget(ids, job["max_new_tokens"], self.config)
+
+        placement = options.parallelism if options.parallelism in ("pipeline", "expert") else None
+        key = (placement, options.compression.weight_quantization, *(
+            getattr(options, name) for name in LAYER_CHOICES if name != "input_layout"
+        ))
         reloaded = key != self.model_key
+        if self.runner is not None and (reloaded or self.runner.options != options):
+            self.runner.close()
+            self.runner = None
         if reloaded:
             emit({"type": "status", "message": "Loading selected layers…"})
             self.model = None
@@ -134,81 +208,120 @@ class InferenceService:
                 torch.cuda.empty_cache()
             self.model = load_model(self.checkpoint, self.config, self.device, options)
             self.model_key = key
-        return ids.to(self.device), reloaded
+        if self.runner is None:
+            self.runner = InferenceEngine(self.model, self.tokenizer, options, self.device)
+        for index, ids in enumerate(token_rows):
+            request_id = self.runner.submit_tokens(
+                ids, job["max_new_tokens"], ignore_eos=job.get("ignore_eos", False),
+            )
+            runs[request_id] = PromptRun(index, ids.size(1))
+        return reloaded
 
     def run(self, job, options, emit):
-        parallel = self.is_parallel(options)
+        parallel = InferenceEngine.requires_distributed(options)
+        runs = {}
         with self.device_context():
-            failure = None
             try:
-                ids, reloaded = self.prepare(job, options, emit)
-            except Exception as error:
-                failure = str(error) or type(error).__name__
-            if parallel:
-                failures = [None] * self.ranks
-                dist.all_gather_object(failures, failure, group=self.command_group)
-                failure = next((error for error in failures if error is not None), None)
-            if failure is not None:
-                raise RuntimeError(failure)
-            self.generate(job, options, ids, parallel, reloaded, emit)
+                failure = None
+                reloaded = False
+                try:
+                    reloaded = self.prepare(job, options, emit, runs)
+                except Exception as error:
+                    failure = str(error) or type(error).__name__
+                if parallel:
+                    states = [None] * self.ranks
+                    dist.all_gather_object(states, (failure, reloaded), group=self.command_group)
+                    failure = next((error for error, _ in states if error is not None), None)
+                    reloaded = any(loaded for _, loaded in states)
+                if failure is not None:
+                    raise RuntimeError(failure)
+                self.generate(job["max_new_tokens"], tuple(runs.values()), runs, parallel, reloaded, emit)
+            finally:
+                for request_id in runs:
+                    self.runner.cancel(request_id)
 
-    def generate(self, job, options, ids, parallel, reloaded, emit):
-        eos_ids = self.config.eos_token_id
-        stop_ids = {eos_ids} if isinstance(eos_ids, int) else set(eos_ids or ())
-        if self.tokenizer.eos_token_id is not None:
-            stop_ids.add(self.tokenizer.eos_token_id)
-
+    def generate(self, limit, ordered, runs, parallel, reloaded, emit):
         emit({"type": "status", "message": "Generating…"})
         primary = not parallel or dist.get_rank() == 0
-        generated = []
-        token_offsets = []
-        last_text = ""
-        with torch.inference_mode(), GpuMemory(self.device) as memory:
+        devices = self.model.model.pipeline_devices or (self.device,)
+        with torch.inference_mode(), GpuMemory(devices) as memory:
             start = perf_counter()
-            for token_id in greedy_tokens(
-                self.model, ids, job["max_new_tokens"], packed=options.input_layout == "packed"
-            ):
-                if token_id in stop_ids:
-                    break
-                token_offsets.append((perf_counter() - start) * 1000)
-                generated.append(token_id)
-                if primary:
-                    text = self.tokenizer.decode(generated, skip_special_tokens=True).rstrip("\ufffd")
-                    if text != last_text:
-                        emit({"type": "output", "text": text})
-                        last_text = text
+            while self.runner.has_work:
+                events = self.runner.step()
+                arrived = (perf_counter() - start) * 1000
+                for event in events:
+                    run = runs[event.request_id]
+                    run.reused_tokens = event.reused_tokens
+                    if event.finished:
+                        run.finished_ms = arrived
+                    if event.token_id is None:
+                        continue
+                    run.times.append(arrived)
+                    run.output.append(event.token_id)
+                    if primary:
+                        text = self.tokenizer.decode(run.output, skip_special_tokens=True).rstrip("\ufffd")
+                        if text != run.text:
+                            emit({"type": "output", "text": text, "index": run.index})
+                            run.text = text
             elapsed = (perf_counter() - start) * 1000
 
-        peak = mean = None
+        peak = mean_memory = None
         if self.device.type == "cuda":
-            peak, mean = memory.peak, memory.mean
+            peak, mean_memory = memory.peak, memory.mean
         if parallel:
-            missing = job["max_new_tokens"] - len(token_offsets)
-            times = torch.tensor([elapsed, *token_offsets, *([0] * missing)],
-                                 device=self.device, dtype=torch.float64)
+            values = [elapsed]
+            for run in ordered:
+                values.extend([run.finished_ms, *run.times, *([0] * (limit - len(run.times)))])
+            times = torch.tensor(values, device=self.device, dtype=torch.float64)
             dist.reduce(times, dst=0, op=dist.ReduceOp.MAX)
-            elapsed, *token_offsets = times.tolist()[:len(generated) + 1]
+            elapsed, *timings = times.tolist()
+            for run in ordered:
+                start = run.index * (limit + 1)
+                run.finished_ms = timings[start]
+                run.times = timings[start + 1:start + 1 + len(run.times)]
             if peak is not None:
-                allocations = torch.tensor([peak, mean], device=self.device, dtype=torch.float64)
+                allocations = torch.tensor([peak, mean_memory], device=self.device, dtype=torch.float64)
                 dist.reduce(allocations, dst=0)
-                peak, mean = allocations.tolist()
+                peak, mean_memory = allocations.tolist()
         if primary:
-            metrics = generation_metrics(elapsed, token_offsets, ids.size(1))
+            requests = [generation_metrics(run.finished_ms, run.times, run.input_tokens) for run in ordered]
+            for metrics, run in zip(requests, ordered):
+                metrics["reused_tokens"] = run.reused_tokens
+            texts = [self.tokenizer.decode(run.output, skip_special_tokens=True) for run in ordered]
+            metrics = self.batch_metrics(requests, elapsed)
             emit({
                 "type": "done",
-                "text": self.tokenizer.decode(generated, skip_special_tokens=True),
+                "text": texts[0],
+                "texts": texts,
                 "model_reloaded": reloaded,
+                "requests": requests,
                 "metrics": {
                     **metrics,
                     "tttf_ms": metrics["ttft_ms"],
                     "peak_memory": peak,
-                    "mean_memory": mean,
+                    "mean_memory": mean_memory,
                 },
             })
 
+    @staticmethod
+    def batch_metrics(requests, elapsed):
+        metrics = {"latency_ms": elapsed}
+        for key in ("ttft_ms", "ttst_ms", "tpot_ms"):
+            samples = [request[key] for request in requests if request[key] is not None]
+            metrics[key] = mean(samples) if samples else None
+        for key in ("input_tokens", "output_tokens", "reused_tokens"):
+            metrics[key] = sum(request[key] for request in requests)
+        gaps = [gap for request in requests for gap in request["itl_ms"]]
+        metrics["itl_ms"] = gaps
+        metrics["itl_p99_ms"] = percentile(gaps, 0.99)
+        metrics["throughput"] = metrics["output_tokens"] * 1000 / max(elapsed, 1e-6)
+        metrics["total_throughput"] = (metrics["input_tokens"] + metrics["output_tokens"]) * 1000 / max(elapsed, 1e-6)
+        return metrics
+
     def dispatch(self, job, options, emit):
-        if self.is_parallel(options):
-            dist.broadcast_object_list([job], src=0, group=self.command_group)
+        if self.ranks > 1:
+            command = job if InferenceEngine.requires_distributed(options) else "clear"
+            dist.broadcast_object_list([command], src=0, group=self.command_group)
         self.run(job, options, emit)
 
     def work(self):
@@ -218,6 +331,12 @@ class InferenceService:
             job = message[0]
             if job is None:
                 return
+            if job == "clear":
+                # Rank zero is switching runners. Drop stale prefix state on idle ranks too.
+                if self.runner is not None:
+                    self.runner.close()
+                    self.runner = None
+                continue
             try:
                 self.run(job, self.validate(job), lambda _: None)
             except Exception as error:
@@ -226,3 +345,12 @@ class InferenceService:
     def stop_workers(self):
         if self.ranks > 1:
             dist.broadcast_object_list([None], src=0, group=self.command_group)
+
+    def close(self):
+        if self.runner is not None:
+            self.runner.close()
+            self.runner = None
+        self.model = None
+        if self.command_group is not None:
+            dist.destroy_process_group(self.command_group)
+            self.command_group = None

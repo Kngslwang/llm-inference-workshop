@@ -5,7 +5,8 @@ UniLLM is a scaffold for a configurable GPU inference engine targeting
 the model, device, and component choices.
 The repository includes runnable PyTorch model implementations, a single-prompt
 generation CLI, a browser-based inference playground, and timed layer
-ablations. Engine scheduling is future work.
+ablations. The CLI and Python engine support request scheduling, prefix
+reuse, and several KV cache and attention backends.
 
 ```text
 unillm/
@@ -45,8 +46,8 @@ example.py
 | `lm_head` | `dense` vocabulary projection | `vocab_parallel` |
 
 QK RMSNorm and final RMSNorm are shared. The fused residual path can combine
-the last residual add with final RMSNorm. All choices use standard causal
-attention and contiguous KV. Edit [`configs/qwen3.xml`](configs/qwen3.xml) to
+the last residual add with final RMSNorm. The layer ablations use standard
+causal attention and contiguous KV. Edit [`configs/qwen3.xml`](configs/qwen3.xml) to
 choose a variant. Parallel choices require a multi-rank `torchrun` launch.
 The [layer comparison](docs/module-selections.md) links the upstream
 implementations. See the [ablation command and results](docs/module-selections.md#run-layer-ablations)
@@ -54,28 +55,29 @@ for Qwen3-0.6B latency and throughput with one selection changed at a time.
 
 ### Engine components
 
-| Component | Runnable today | Planned alternatives |
-| --- | --- | --- |
-| Scheduler | One request at a time | Static batching, continuous batching, cache-aware scheduling |
-| KV cache manager | Contiguous KV cache | Paged KV cache |
-| Prefix reuse | No reuse across requests | Hash-based automatic prefix caching (APC), tree-based RadixAttention |
-| Attention backend | Standard causal attention | FlashAttention, paged attention |
-| Decoding | Greedy autoregressive decoding | Sampling, speculative decoding with EAGLE, Medusa, DFlash, or tree speculation |
-| Compression | Model and KV cache in floating point | Weight quantization and KV cache quantization as independent choices |
-| Parallelism | Single GPU and layer-level tensor parallelism | Pipeline, expert, and sequence/context parallelism |
+| XML field | Implemented choices |
+| --- | --- |
+| `scheduler` | `static`, `continuous`, `cache-aware` |
+| `kv_cache` | `contiguous`, `paged` |
+| `prefix` | `none`, `apc` (hash-indexed), `radix` (compressed token tree) |
+| `attention` | `standard`, `flash` (CUDA PyTorch FlashAttention), `paged` (blockwise PyTorch reference) |
+| `weight_quantization` | `none`, `int8` per output row |
+| `kv_cache_quantization` | `none`, `int8` per token and KV head |
+| `parallelism` | `single-gpu`, `tensor`, `pipeline`, `expert`, `context` |
 
-In the planned runtime, the scheduler groups requests for prefill and decode.
-The prefix system checks for reusable KV states, and the KV cache manager
-allocates storage for new states. Model layers use the configured attention
-kernel to access those states during execution. The decoding strategy handles
-token selection and, for speculative methods, candidate verification. For
-example, the planned PagedAttention path pairs paged cache allocation with the
-paged attention kernel. The scaffold accepts strategy selections without
-checking their runtime compatibility.
+The runner batches requests at model-step boundaries. Static mode waits for
+the current batch to finish before admitting more requests. Continuous mode
+fills available slots between steps. Cache-aware mode prioritizes resident
+prefix hits and ages queued requests. Paged caches use fixed-size blocks
+with reference counting and copy-on-write for shared tails.
+[PagedAttention design](https://arxiv.org/abs/2309.06180) ·
+[APC design](https://docs.vllm.ai/en/v0.10.0/design/automatic_prefix_caching.html) ·
+[RadixAttention design](https://arxiv.org/abs/2312.07104)
 
 ## Local models
 
-`unillm.models.qwen3` and `unillm.models.llama3` are plain PyTorch modules.
+`unillm.models.qwen3`, `unillm.models.llama3`, and `unillm.models.qwen3_moe`
+are plain PyTorch modules.
 UniLLM owns the model configuration, RoPE, forward pass, output types, and
 KV cache. Its checkpoint loader reads local or Hub `config.json` files and
 loads single-file or sharded SafeTensors checkpoints. Transformers is used
@@ -115,8 +117,8 @@ pass `cache_position` explicitly. See
 A future decode accelerator can submit multiple candidate tokens in one
 forward call and inspect their logits. The standard cache updates in place.
 Call `cache.truncate(accepted_length)` with the total length of the accepted
-prefix to drop rejected candidates from every layer. FlashAttention, paged
-cache allocation, and speculative verification are still to be implemented.
+prefix to drop rejected candidates from every layer. A speculative
+verification loop is future work.
 
 ## Command line
 
@@ -130,10 +132,11 @@ uni-llm --config configs/qwen3.xml --prompt "The capital of France is" --out com
 
 Use `--out -`, `--out ''`, or omit `--out` to write to stdout. A file receives
 only the generated text and is overwritten if it already exists. The CLI uses
-standard attention and greedy decoding. It treats the prompt as raw text, so
-it does not apply a chat template.
+the selected attention backend and greedy decoding. Prompts are raw text.
+Repeat `--prompt` for a batch. Batched completions are written as a JSON array
+in input order.
 
-The XML accepts `model_id` (a Qwen3 or text Llama repository ID or local
+The XML accepts `model_id` (a Qwen3, Qwen3 MoE, or text Llama repository ID or local
 checkpoint directory), `device` (the sample uses `cuda`, with `cpu` also
 available), `max_new_tokens` (a positive integer), and the
 [layer selections](#model-layers). The included config selects packed QKV
@@ -142,6 +145,107 @@ generated tokens. See the [single-GPU tuning results](docs/module-selections.md#
 for the comparison. If you select
 a sharded layer, launch with `torchrun --standalone --nproc-per-node=2
 --module unillm.cli` followed by the same CLI arguments.
+
+### Run the engine
+
+```bash
+python -m unillm.cli --config configs/qwen3-paged.xml \
+  --prompt "The capital of France is" \
+  --prompt "The capital of Spain is"
+```
+
+Set `max_batch_size`, `max_step_tokens`, and `prefill_chunk_size` to bound
+each step. `page_size` and `max_cache_pages` bound paged KV storage per layer,
+with conservative admission reservations for active requests. Set
+`prefix_cache_entries` to cap retained prompt snapshots. To reuse prefixes
+across batches, keep a Python runner open in the same trust domain:
+
+```python
+from pathlib import Path
+from unillm.cli import read_config
+from unillm.engine.runner import InferenceEngine
+
+request = read_config(Path("configs/qwen3-paged.xml"))
+with InferenceEngine.from_pretrained(request.engine) as engine:
+    engine.generate(["The capital of France is"], max_new_tokens=1)
+    engine.submit("The capital of France is known for", max_new_tokens=16)
+    while engine.has_work:
+        for event in engine.step():
+            print(event)
+```
+
+The runner supports greedy decoding. FlashAttention requires CUDA.
+Paged attention requires paged allocation and reads blocks directly.
+The paged backend and INT8 dequantization are reference PyTorch
+implementations. INT8 weights require unsharded layers and separate MLP
+projections. Context parallelism shards KV positions across ranks using
+standard attention and uncompressed contiguous KV. Tensor, context, and
+expert modes require a multi-rank `torchrun` launch with the same requests
+on each rank. Expert mode requires a Qwen3 MoE checkpoint with
+individually named expert weights. Pipeline
+mode shards layers across visible GPUs in one process using host-staged
+copies. It executes stages sequentially without microbatch overlap.
+
+The playground and CLI both use the engine runner. `bench.py` and
+`tune.py` measure model layer choices with the baseline engine settings.
+
+## Compare UniLLM, vLLM, and SGLang
+
+`bench.py --compare-serving` compares the UniLLM XML selection and any extra
+named selections against vLLM and SGLang with their default serving settings.
+To compare on the same GPU, install the reference servers in separate Python
+environments and launch them one at a time:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python bench.py --compare-serving --launch-defaults \
+  --config configs/qwen3.xml \
+  --vllm-python /path/to/vllm-env/bin/python \
+  --sglang-python /path/to/sglang-env/bin/python \
+  --prompt "The capital of France is" \
+  --extra-prompt "A traveler comparing several capitals in Western Europe begins her itinerary in the capital of Spain, which is" \
+  --selection 'separate:qkv_projection=separate' \
+  --selection 'flash:attention=flash' \
+  --selection 'paged:scheduler=cache-aware,kv_cache=paged,prefix=radix,attention=paged' \
+  --output-tokens 32 --warmup 3 --runs 100 --detailed
+```
+
+Omit `--launch-defaults` to use running servers. The defaults are UniLLM at
+`127.0.0.1:8765`, vLLM at `127.0.0.1:8000`, and SGLang at
+`127.0.0.1:30000`. Override them with `--unillm-url`, `--vllm-url`, and
+`--sglang-url`, or use `--backends` to measure a subset. Start the UniLLM web
+server with the same XML file so its batch, chunk, and cache limits match.
+Set `--served-model` if the reference servers expose a different API alias.
+See the [vLLM serving docs](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/)
+and [SGLang serving docs](https://docs.sglang.ai/basic_usage/openai_api_completions.html).
+
+Each server receives the same pretokenized prompts, greedily generates a
+fixed number of tokens with EOS ignored, and finishes one HTTP batch before
+the next batch starts. Warmup is excluded from the serving results.
+Repeated prompts can benefit from each server's configured prefix cache.
+The table reports client time to first text, estimated TPOT from streamed
+text, end-to-end batch latency, and token and request throughput. Detailed
+output adds P50/P90/P95/P99, inter-chunk gaps, and total token throughput.
+Optional SLO flags measure goodput. Use `--json-out results.json` to save the
+comparison. GPU allocation is outside this HTTP comparison because the
+providers do not share a memory metric.
+
+### Qwen3-0.6B serving comparison
+
+Measured on one RTX 6000 Ada with 5- and 19-token prompts, 32 output tokens
+per prompt, 3 warmup batches, and 12 timed batches per case.
+
+| Backend or selection | TTFT P50 | TPOT P50 | Batch latency P99 | Output throughput |
+| --- | ---: | ---: | ---: | ---: |
+| UniLLM XML default | 19.78 ms | 19.16 ms | 619.76 ms | 103.96 tok/s |
+| UniLLM separate QKV | 20.04 ms | 19.39 ms | 629.30 ms | 102.63 tok/s |
+| UniLLM FlashAttention | 14.57 ms | 13.80 ms | 445.92 ms | 144.18 tok/s |
+| UniLLM paged attention with radix reuse | 30.38 ms | 34.49 ms | 1,118.45 ms | 58.07 tok/s |
+| vLLM 0.10.2 defaults | 4.81 ms | 2.71 ms | 91.54 ms | 705.10 tok/s |
+| SGLang 0.5.5 defaults | 10.99 ms | 2.17 ms | 79.61 ms | 816.20 tok/s |
+
+SGLang used the same local checkpoint and the matching FlashInfer CUDA 12.8
+JIT-cache wheel. Interpret batch P99 as exploratory at this sample size.
+This workload measures warm, sequential HTTP batches.
 
 ## Inference playground
 
@@ -163,10 +267,17 @@ torchrun --standalone --nproc-per-node=2 --module unillm.web --config configs/qw
 ```
 
 On hosts where NCCL peer traffic stalls, prefix that command with
-`NCCL_P2P_DISABLE=1`. Change the eight layer selections, run a prompt,
-and compare the latest eight completed runs. The page keeps up to 200
-measurements in memory for percentile summaries. Refreshing the page
-clears them.
+`NCCL_P2P_DISABLE=1`. Use the **Engine choices** and **Model layers**
+sections to configure a run. Start with `--config configs/qwen3-paged.xml`
+to preset cache-aware batching, paged attention, and radix prefix reuse.
+Use **Add prompt** to submit up to eight prompts as a batch. The page
+streams each completion separately and shows how many prompt tokens were
+reused. Repeated runs with the same configuration retain prefix state.
+The server accepts one browser run at a time, and the scheduler operates
+on the prompts in that run.
+
+The page compares the latest eight runs and keeps up to 200 measurements
+in memory for percentile summaries. Refreshing the page clears them.
 
 The playground applies the checkpoint's chat template when it provides one.
 For Qwen3 it requests a direct answer with thinking mode disabled. The CLI
@@ -184,12 +295,14 @@ and benchmark continue to use raw prompts.
 | Peak memory | Peak PyTorch-allocated GPU memory during generation, summed across active devices |
 | Mean memory | Time-weighted PyTorch-allocated GPU memory sampled every 20 ms, summed across active devices |
 
-The latency table reports mean, P50, P90, P95, and P99 for matching prompts,
-output limits, layer selections, and model-load states. Request latency,
-TTFT, and TPOT use one sample per completed request. ITL uses per-token
-gaps. Request P99 is exploratory below 100 observations. The serial
-request rate excludes the idle time between clicks. This playground does
-not simulate concurrent serving load.
+For batched runs, the latest metrics average TTFT, TTST, and TPOT across
+prompts and report total throughput and allocated GPU memory for the batch.
+The latency table reports mean, P50, P90, P95, and P99 for matching prompt
+batches, output limits, settings, prefix hits, and model-load states.
+Server latency, TTFT, and TPOT use per-request samples. Browser latency and
+TTOF use one sample per run. ITL uses per-token gaps. Request P99 is
+exploratory below 100 observations. The displayed request rate excludes
+idle time between runs.
 [vLLM benchmark metric conventions](https://docs.vllm.ai/en/stable/cli/bench/serve/)
 
 Both memory metrics include the resident model weights and are unavailable
@@ -217,7 +330,7 @@ python bench.py --config configs/qwen3.xml --prompt "The capital of France is" \
 - [x] Own the model runtime and dense KV cache in UniLLM, and load SafeTensors
   checkpoints directly.
 - [ ] Validate the full Qwen3-0.6B checkpoint on CUDA with and without caching.
-- [ ] Add an engine runner that wires `EngineConfig` to implemented backends
+- [x] Add an engine runner that wires `EngineConfig` to implemented backends
   and rejects unsupported combinations.
 - [x] Add single-prompt greedy generation with EOS stopping and an XML-driven CLI.
 - [ ] Add sampling and connect the generation loop to `chat.py`.
@@ -226,24 +339,25 @@ python bench.py --config configs/qwen3.xml --prompt "The capital of France is" \
 
 ### Batching, cache, and attention
 
-- [ ] Implement static batching, then continuous batching with request
+- [x] Implement static batching, then continuous batching with request
   admission and completion between decode steps.
-- [ ] Add a paged KV cache manager with block allocation, slot mapping, and
+- [x] Add a paged KV cache manager with block allocation, block tables, and
   reclamation when requests finish.
-- [ ] Add FlashAttention and paged attention backends. Check prefill and
-  decode logits against standard attention before comparing performance.
-- [ ] Add hash-based automatic prefix caching (APC), then radix-tree reuse
-  and cache-aware scheduling. Measure prefix hit rate and prefill savings.
+- [x] Add FlashAttention and blockwise paged attention backends.
+- [x] Add hash-based automatic prefix caching (APC), then radix-tree reuse
+  and cache-aware scheduling.
+- [ ] Benchmark scheduler throughput, prefix hit rate, and paged attention.
 
 ### Decode acceleration, compression, and parallelism
 
 - [ ] Build a speculative decoding loop with candidate verification and KV
   cache rollback. Add EAGLE, Medusa, DFlash, and tree speculation incrementally.
-- [ ] Add weight and KV cache quantization independently. Measure their
-  effects on output quality, throughput, and GPU memory.
+- [x] Add independent INT8 weight and KV cache quantization.
+- [ ] Measure quantization effects on output quality, throughput, and GPU memory.
 - [x] Add layer-level tensor parallelism for embedding, QKV, output projection,
   SwiGLU, and LM head.
-- [ ] Add pipeline parallelism, then explore sequence/context and expert parallelism.
+- [x] Add pipeline placement, context-sharded KV, and expert sharding for Qwen3 MoE.
+- [ ] Overlap pipeline microbatches and optimize expert dispatch.
 
 ## Try the scaffold
 

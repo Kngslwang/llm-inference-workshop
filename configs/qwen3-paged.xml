@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<uni-llm>
+    <model_id>Qwen/Qwen3-0.6B</model_id>
+    <device>cuda</device>
+    <scheduler>cache-aware</scheduler>
+    <kv_cache>paged</kv_cache>
+    <prefix>radix</prefix>
+    <attention>paged</attention>
+    <max_batch_size>4</max_batch_size>
+    <page_size>16</page_size>
+    <max_cache_pages>512</max_cache_pages>
+    <prefill_chunk_size>256</prefill_chunk_size>
+    <max_new_tokens>32</max_new_tokens>
+</uni-llm>

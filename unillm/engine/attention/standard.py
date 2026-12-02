@@ -4,8 +4,6 @@ from typing import Optional, Protocol
 
 import torch
 from torch import Tensor
-from ..kv_cache.contiguous import ContiguousKVCache
-
 
 class AttentionKernel(Protocol):
     """Accept post-RoPE Q/K/V in [batch, heads, tokens, head_dim] order.
@@ -29,8 +27,6 @@ def standard_attention(
     """Compute dense grouped-query attention with optional key padding."""
     past_length = 0
     if cache is not None:
-        if not isinstance(cache, ContiguousKVCache):
-            raise TypeError("Standard attention requires a UniLLM ContiguousKVCache")
         past_length = cache.get_seq_length(layer_idx)
 
     key_length = past_length + key.size(-2)

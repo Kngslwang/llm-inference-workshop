@@ -41,6 +41,7 @@ def main():
     from unillm.utils.tokenizer import encode_chat_prompt, load_tokenizer
 
     base = read_config(args.config).engine
+    base.require_layer_runtime()
     device = generation_device(base.device)
     if device.type != "cuda":
         parser.error("this sweep is designed for a single CUDA device")

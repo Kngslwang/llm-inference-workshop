@@ -1,4 +1,4 @@
-"""Measure layer choices on the greedy generation path."""
+"""Benchmark UniLLM layer choices or compare streaming serving backends."""
 
 import argparse
 from dataclasses import replace
@@ -105,6 +105,7 @@ def compare(args, request, device) -> None:
     from unillm.utils.tokenizer import load_tokenizer
 
     engine = request.engine
+    engine.require_layer_runtime()
     output_tokens = args.output_tokens or request.max_new_tokens
     checkpoint = resolve_checkpoint(engine.model_id)
     config = ModelConfig.from_directory(checkpoint)
@@ -175,6 +176,8 @@ def main() -> None:
     parser.add_argument("--extra-prompt", action="append", default=[],
                         help="Add a request to the timed batch. Repeat for unequal prompt lengths.")
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--compare-serving", action="store_true",
+                           help="Compare UniLLM selections with vLLM, SGLang, and Nano-vLLM over HTTP")
     selection.add_argument("--qkv-projection", choices=[*LAYER_CHOICES["qkv_projection"], "both"],
                            help="Override the XML choice or compare separate and packed")
     selection.add_argument("--ablate-layer", choices=["all", *LAYER_CHOICES],
@@ -188,8 +191,53 @@ def main() -> None:
     parser.add_argument("--output-tokens", type=positive_int)
     parser.add_argument("--batch-size", type=positive_int, default=1, help="Preview batch size")
     parser.add_argument("--input-tokens", type=positive_int, help="Preview prompt length")
+    servers = parser.add_argument_group("serving comparison")
+    servers.add_argument("--backends", nargs="+", choices=["unillm", "vllm", "sglang", "nano-vllm"],
+                         help="Backends to measure (default: unillm vllm sglang)")
+    servers.add_argument("--selection", action="append", default=[],
+                         help="Additional UniLLM case, NAME:field=value[,field=value]")
+    servers.add_argument("--launch-defaults", action="store_true",
+                         help="Start servers one at a time on the visible GPU(s)")
+    servers.add_argument("--vllm-python", help="Python interpreter for the managed vLLM server")
+    servers.add_argument("--sglang-python", help="Python interpreter for the managed SGLang server")
+    servers.add_argument("--nano-python", help="Python interpreter for the managed Nano-vLLM adapter")
+    servers.add_argument("--unillm-url", default="http://127.0.0.1:8765")
+    servers.add_argument("--vllm-url", default="http://127.0.0.1:8000")
+    servers.add_argument("--sglang-url", default="http://127.0.0.1:30000")
+    servers.add_argument("--nano-vllm-url", help="URL of a running Nano-vLLM benchmark adapter")
+    servers.add_argument("--served-model", help="OpenAI API model alias, if different from the XML model")
+    servers.add_argument("--timeout", type=positive_int, default=120, help="HTTP request timeout in seconds")
+    servers.add_argument("--startup-timeout", type=positive_int, default=300)
+    servers.add_argument("--json-out", type=Path, help="Save serving comparison metrics as JSON")
     args = parser.parse_args()
 
+    if args.compare_serving:
+        if not args.prompt or any(not prompt.strip() for prompt in [args.prompt, *args.extra_prompt]):
+            parser.error("--compare-serving requires a non-empty --prompt")
+        if args.batch_size != 1 or args.input_tokens is not None:
+            parser.error("serving comparisons use --prompt and --extra-prompt to define the batch")
+        python_overrides = (args.vllm_python, args.sglang_python, args.nano_python)
+        if any(python_overrides) and not args.launch_defaults:
+            parser.error("server Python overrides require --launch-defaults")
+        args.backends = args.backends or ["unillm", "vllm", "sglang"]
+        if len(args.backends) != len(set(args.backends)):
+            parser.error("each backend may be selected once")
+        if args.selection and "unillm" not in args.backends:
+            parser.error("--selection requires the UniLLM backend")
+        if "nano-vllm" in args.backends and not (args.launch_defaults or args.nano_vllm_url):
+            parser.error("nano-vllm requires --launch-defaults or --nano-vllm-url")
+        args.config = args.config or Path("configs/qwen3.xml")
+        try:
+            from unillm.serving_bench import compare_serving
+
+            compare_serving(args, read_config(args.config))
+        except (ImportError, OSError, ElementTree.ParseError, ValueError, RuntimeError) as error:
+            parser.exit(1, f"bench.py: {error}\n")
+        return
+
+    if any((args.backends, args.selection, args.launch_defaults, args.vllm_python,
+            args.sglang_python, args.nano_python, args.nano_vllm_url, args.json_out)):
+        parser.error("serving options require --compare-serving")
     if args.config:
         if not args.prompt or any(not prompt.strip() for prompt in [args.prompt, *args.extra_prompt]):
             parser.error("--config requires a non-empty --prompt")

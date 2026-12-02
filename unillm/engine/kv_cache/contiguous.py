@@ -35,3 +35,12 @@ class ContiguousKVCache:
                 index: (k[..., :length, :], v[..., :length, :])
                 for index, (k, v) in self._layers.items()
             }
+
+    def fork(self, length: int):
+        child = ContiguousKVCache()
+        child._layers = dict(self._layers)
+        child.truncate(length)
+        return child
+
+    def close(self):
+        self._layers.clear()

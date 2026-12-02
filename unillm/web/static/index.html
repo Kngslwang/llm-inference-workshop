@@ -23,7 +23,7 @@
     <div class="intro">
       <div>
         <h1>Inference playground</h1>
-        <p>Choose a layer combination, run a prompt, and compare performance.</p>
+        <p>Choose engine and model settings, run prompts, and compare performance.</p>
       </div>
       <div class="model-badge"><span>Model</span><strong id="modelName">Qwen3-0.6B</strong></div>
     </div>
@@ -31,17 +31,33 @@
     <div class="workspace">
       <form id="runForm" class="panel controls">
         <div class="panel-header">
-          <h2>Layer configuration</h2>
+          <h2>Configuration</h2>
           <button type="button" class="text-button" id="resetButton" disabled>Reset</button>
         </div>
-        <div class="option-grid" id="selectors"></div>
+        <details class="settings-section" open>
+          <summary>Engine choices</summary>
+          <div class="option-grid" id="engineSelectors"></div>
+          <p class="hint" id="engineHint"></p>
+        </details>
+        <details class="settings-section" open>
+          <summary>Model layers</summary>
+          <div class="option-grid" id="selectors"></div>
+        </details>
         <p class="hint" id="deviceHint"></p>
         <div class="prompt-control">
-          <label for="prompt">Prompt</label>
-          <textarea id="prompt" name="prompt" required maxlength="12000" rows="4">Explain the difference between prefill and decoding in an LLM inference engine.</textarea>
+          <div class="prompt-toolbar">
+            <h3>Prompts</h3>
+            <button type="button" class="text-button" id="addPrompt" disabled>Add prompt</button>
+          </div>
+          <div class="prompt-list" id="promptList">
+            <div class="prompt-entry">
+              <label for="prompt">Prompt 1</label>
+              <textarea id="prompt" name="prompt" required maxlength="12000" rows="3">Explain the difference between prefill and decoding in an LLM inference engine.</textarea>
+            </div>
+          </div>
         </div>
         <div class="actions">
-          <label class="limit" for="limit">Max output tokens
+          <label class="limit" for="limit">Max tokens per prompt
             <input id="limit" name="limit" type="number" min="1" max="256" value="64" required>
           </label>
           <button class="run-button" id="runButton" type="submit" disabled>
@@ -55,6 +71,7 @@
           <div class="panel-header">
             <h2 id="output-title">Generated output</h2>
             <div class="output-actions">
+              <span class="subtle" id="prefixSummary" hidden></span>
               <span class="run-status" id="runStatus" role="status">Ready</span>
               <button type="button" class="text-button" id="copyButton" disabled>Copy</button>
             </div>

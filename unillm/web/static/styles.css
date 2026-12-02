@@ -93,6 +93,10 @@ h1 { font-size: clamp(1.95rem, 5vw, 2.85rem); line-height: 1.12; letter-spacing:
 }
 .text-button:hover:not(:disabled) { border-color: var(--line); background: var(--surface); color: var(--text); }
 .option-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem .75rem; padding: 1rem 1.2rem .6rem; }
+.settings-section + .settings-section { border-top: 1px solid var(--line); margin-top: .85rem; }
+.settings-section summary { cursor: pointer; padding: .8rem 1.2rem .3rem; color: var(--text); font-size: .95rem; font-weight: 680; }
+.settings-section summary::marker { color: var(--accent); }
+.settings-section .option-grid { padding-top: .6rem; }
 .option, .prompt-control, .limit { display: grid; gap: .4rem; color: #dae3ef; }
 .option, .limit, .prompt-control label { font-size: .88rem; font-weight: 620; }
 .select-wrap { position: relative; min-width: 0; }
@@ -121,6 +125,10 @@ select { appearance: none; cursor: pointer; min-height: 2.55rem; padding: .48rem
 select:disabled { cursor: default; opacity: .7; }
 .hint { padding-inline: 1.2rem; font-size: .82rem; color: var(--muted); line-height: 1.45; min-height: 1rem; }
 .prompt-control { border-top: 1px solid var(--line); margin-top: .9rem; padding: .9rem 1.2rem 0; }
+.prompt-toolbar, .prompt-label { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.prompt-toolbar h3 { margin: 0; font-size: .97rem; }
+.prompt-list, .prompt-entry { display: grid; gap: .5rem; }
+.prompt-list { gap: .8rem; }
 textarea { resize: vertical; min-height: 6.1rem; padding: .68rem; line-height: 1.55; }
 .actions { display: flex; gap: 1rem; align-items: flex-end; justify-content: space-between; padding: .9rem 1.2rem 1.15rem; }
 .limit { max-width: 9.25rem; }
@@ -143,6 +151,8 @@ input { min-height: 2.55rem; padding: .38rem .6rem; }
 .play { width: 0; height: 0; border-block: .32rem solid transparent; border-left: .5rem solid currentColor; }
 
 .output-actions { display: flex; align-items: center; gap: .5rem; }
+.output-item + .output-item { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
+.output-item h3 { margin: 0 0 .32rem; color: var(--muted); font-size: .88rem; }
 .run-status, .subtle { color: var(--muted); font-size: .8rem; text-align: right; }
 .run-status[data-state="active"] { color: var(--accent); }
 .output {
@@ -185,7 +195,7 @@ tbody tr:last-child td { border-bottom: none; }
   .brand small { display: none; }
   .connection { font-size: .8rem; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .panel-header, .option-grid, .prompt-control, .actions, .metrics { padding-inline: .85rem; }
+  .panel-header, .option-grid, .prompt-control, .actions, .metrics, .settings-section summary { padding-inline: .85rem; }
   .hint { padding-inline: .85rem; }
   .output { margin-inline: .85rem; min-height: 10rem; }
 }

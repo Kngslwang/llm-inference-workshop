@@ -31,6 +31,12 @@ class ModelConfig:
     use_sliding_window: bool = False
     sliding_window: Optional[int] = None
     torch_dtype: Optional[str] = None
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    decoder_sparse_step: int = 1
+    mlp_only_layers: Optional[list[int]] = None
+    norm_topk_prob: bool = False
 
     def __post_init__(self):
         if self.num_key_value_heads is None:
@@ -43,6 +49,11 @@ class ModelConfig:
             or not self.head_dim or self.head_dim % 2 or self.head_dim < 0
         ):
             raise ValueError("invalid query/KV head counts or rotary head dimension")
+        if self.model_type == "qwen3_moe" and (
+            not 1 <= self.num_experts_per_tok <= self.num_experts
+            or self.moe_intermediate_size < 1 or self.decoder_sparse_step < 1
+        ):
+            raise ValueError("invalid Qwen3 MoE expert count, hidden size, or sparse layer interval")
 
     @classmethod
     def from_directory(cls, directory: Path):

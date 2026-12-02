@@ -1,4 +1,4 @@
-"""User-selected settings for a future inference runtime."""
+"""User-selected model layers and engine policies."""
 
 from dataclasses import dataclass, field
 
@@ -20,6 +20,16 @@ LAYER_CHOICES = {
     "residual_norm": ("separate", "fused"),
     "mlp": ("separate", "packed", "tensor_parallel"),
     "lm_head": ("dense", "vocab_parallel"),
+}
+
+ENGINE_CHOICES = {
+    "scheduler": tuple(value.value for value in SchedulerStrategy),
+    "kv_cache": tuple(value.value for value in KVCacheAllocation),
+    "prefix": tuple(value.value for value in PrefixStrategy),
+    "attention": tuple(value.value for value in AttentionBackend),
+    "weight_quantization": ("none", "int8"),
+    "kv_cache_quantization": ("none", "int8"),
+    "parallelism": tuple(value.value for value in ParallelismStrategy),
 }
 
 
@@ -44,8 +54,31 @@ class EngineConfig:
     residual_norm: str = "separate"
     mlp: str = "separate"
     lm_head: str = "dense"
+    max_batch_size: int = 4
+    max_step_tokens: int = 512
+    prefill_chunk_size: int = 256
+    page_size: int = 16
+    max_cache_pages: int = 512
+    prefix_cache_entries: int = 16
 
     def __post_init__(self):
         for name, choices in LAYER_CHOICES.items():
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of: {', '.join(choices)}")
+        if min(self.max_batch_size, self.prefill_chunk_size, self.page_size, self.max_cache_pages) < 1:
+            raise ValueError("batch, chunk, and cache limits must be positive")
+        if self.max_step_tokens < self.max_batch_size:
+            raise ValueError("max_step_tokens must be at least max_batch_size")
+        if self.prefix_cache_entries < 0:
+            raise ValueError("prefix_cache_entries cannot be negative")
+
+    def require_layer_runtime(self):
+        """Protect legacy callers that only time or stream model layer choices."""
+        defaults = EngineConfig()
+        for field_name in (
+            "scheduler", "kv_cache", "prefix", "attention", "parallelism", "compression",
+            "max_batch_size", "max_step_tokens", "prefill_chunk_size",
+            "page_size", "max_cache_pages", "prefix_cache_entries",
+        ):
+            if getattr(self, field_name) != getattr(defaults, field_name):
+                raise ValueError(f"{field_name} requires the InferenceEngine runner or uni-llm CLI")

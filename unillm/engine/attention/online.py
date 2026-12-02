@@ -1,0 +1,67 @@
+"""Streaming softmax for paged and context-sharded attention."""
+
+import torch
+import torch.distributed as dist
+
+from ..kv_cache.paged import PagedKVCache
+
+
+class OnlineSoftmax:
+    def __init__(self, query, kv_heads, scale):
+        self.shape = query.shape
+        self.dtype = query.dtype
+        groups = query.size(1) // kv_heads
+        self.query = query.float().unflatten(1, (kv_heads, groups))
+        self.scale = scale
+        self.maximum = self.query.new_full((*self.query.shape[:-1], 1), float("-inf"))
+        self.denominator = torch.zeros_like(self.maximum)
+        self.numerator = torch.zeros_like(self.query)
+
+    def add(self, key, value, allowed):
+        scores = (self.query @ key.float().unsqueeze(2).transpose(-1, -2)) * self.scale
+        scores.masked_fill_(~allowed, float("-inf"))
+        maximum = torch.maximum(self.maximum, scores.amax(dim=-1, keepdim=True))
+        safe = maximum.masked_fill(~maximum.isfinite(), 0)
+        adjust = (self.maximum - safe).exp()
+        weights = (scores - safe).exp()
+        self.denominator = adjust * self.denominator + weights.sum(dim=-1, keepdim=True)
+        self.numerator = adjust * self.numerator + weights @ value.float().unsqueeze(2)
+        self.maximum = maximum
+
+    def combine_ranks(self):
+        global_max = self.maximum.clone()
+        dist.all_reduce(global_max, op=dist.ReduceOp.MAX)
+        safe = global_max.masked_fill(~global_max.isfinite(), 0)
+        scale = (self.maximum - safe).exp()
+        self.denominator.mul_(scale)
+        self.numerator.mul_(scale)
+        dist.all_reduce(self.denominator)
+        dist.all_reduce(self.numerator)
+
+    def finish(self):
+        tiny = torch.finfo(torch.float32).tiny
+        return (self.numerator / self.denominator.clamp_min(tiny)).reshape(self.shape).to(self.dtype)
+
+
+def paged_attention(query, key, value, *, layer_idx, cache, cache_position,
+                    attention_mask, scale, metadata):
+    """Compute causal attention one physical KV page at a time."""
+    if not isinstance(cache, PagedKVCache):
+        raise TypeError("paged attention requires paged KV allocation")
+    previous = cache.get_seq_length(layer_idx)
+    end = previous + key.size(-2)
+    if attention_mask is not None and attention_mask.shape != (query.size(0), end):
+        raise ValueError("attention_mask must cover every cached and current token")
+    cache.append(key, value, layer_idx)
+    query_slots = torch.arange(previous, end, device=query.device)
+    softmax = OnlineSoftmax(query, key.size(1), scale)
+    start = 0
+    for page_key, page_value in cache.blocks(layer_idx, query.dtype):
+        stop = start + page_key.size(-2)
+        slots = torch.arange(start, stop, device=query.device)
+        allowed = slots <= query_slots[:, None]
+        if attention_mask is not None:
+            allowed = allowed & attention_mask[:, None, None, None, start:stop].bool()
+        softmax.add(page_key, page_value, allowed)
+        start = stop
+    return softmax.finish()

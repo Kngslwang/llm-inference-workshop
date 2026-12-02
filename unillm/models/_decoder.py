@@ -80,6 +80,7 @@ class DecoderModel(DecoderModule):
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config)
         self.fuse_residual_norm = False
+        self.pipeline_devices = ()
         self.apply(self._init_weights)
 
     def get_input_embeddings(self):
@@ -115,16 +116,29 @@ class DecoderModel(DecoderModule):
             attention_kernel=attention_kernel, cache=cache,
             cache_position=cache_position, attention_mask=attention_mask, metadata=attention_metadata,
         )
-        if self.fuse_residual_norm:
-            residual = None
-            for layer in self.layers:
+        residual = None
+        for index, layer in enumerate(self.layers):
+            if self.pipeline_devices:
+                device = self.pipeline_devices[index]
+                if hidden.device != device:
+                    transfer = self.pipeline_transfer
+                    hidden = transfer(hidden, device)
+                    if residual is not None:
+                        residual = transfer(residual, device)
+                    position_embeddings = tuple(transfer(embedding, device) for embedding in position_embeddings)
+                    for name in ("cache_position", "attention_mask"):
+                        tensor = attention_kwargs[name]
+                        if tensor is not None:
+                            attention_kwargs[name] = transfer(tensor, device)
+            if self.fuse_residual_norm:
                 hidden, residual = layer.forward_fused(
                     hidden, residual, position_embeddings, **attention_kwargs
                 )
+            else:
+                hidden = layer(hidden, position_embeddings, **attention_kwargs)
+        if residual is not None:
             hidden, _ = self.norm.add_and_normalize(hidden, residual)
         else:
-            for layer in self.layers:
-                hidden = layer(hidden, position_embeddings, **attention_kwargs)
             hidden = self.norm(hidden)
         return DecoderOutput(last_hidden_state=hidden, past_key_values=cache)
 
@@ -156,9 +170,47 @@ class DecoderForCausalLM(DecoderModule):
             self.model.embed_tokens.weight = embeddings.weight
 
     def compute_logits(self, hidden):
+        if self.model.pipeline_devices:
+            hidden = self.model.pipeline_transfer(hidden, self.model.pipeline_devices[0])
         return self.lm_head(hidden)
 
-    def forward_packed(self, sequences, *, past_key_values=None):
+    def forward_padded(self, sequences, *, past_key_values, attention_kernel=standard_attention):
+        """Run dense, right-padded projections and attend over each request's valid tokens."""
+        lengths = tuple(tokens.numel() for tokens in sequences)
+        width = max(lengths)
+        device = sequences[0].device
+        input_ids = torch.stack([
+            torch.nn.functional.pad(tokens, (0, width - length))
+            for tokens, length in zip(sequences, lengths)
+        ])
+        slots = torch.arange(width, device=device)
+        starts = torch.tensor([cache.get_seq_length() for cache in past_key_values], device=device)
+        positions = (starts[:, None] + slots).masked_fill(
+            slots >= torch.tensor(lengths, device=device)[:, None], 0
+        )
+
+        def attend(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
+            rows = []
+            for index, (length, seq_cache) in enumerate(zip(lengths, cache)):
+                row = slice(index, index + 1)
+                output = attention_kernel(
+                    query[row, :, :length], key[row, :, :length], value[row, :, :length],
+                    layer_idx=layer_idx, cache=seq_cache, cache_position=cache_position[index, :length],
+                    scale=scale, attention_mask=None, metadata=None,
+                )
+                rows.append(torch.nn.functional.pad(output, (0, 0, 0, width - length)))
+            return torch.cat(rows, dim=0)
+
+        output = self.model(
+            input_ids, past_key_values=past_key_values, position_ids=positions,
+            cache_position=positions, attention_kernel=attend, use_cache=True,
+        )
+        hidden = output.last_hidden_state
+        rows = torch.arange(len(lengths), device=hidden.device)
+        last = torch.tensor(lengths, device=hidden.device) - 1
+        return CausalLMOutput(self.compute_logits(hidden[rows, last].unsqueeze(1)), past_key_values)
+
+    def forward_packed(self, sequences, *, past_key_values=None, attention_kernel=standard_attention):
         """Return one next-token logit row per unpadded token sequence."""
         lengths = tuple(tokens.numel() for tokens in sequences)
         if not lengths or any(tokens.ndim != 1 or tokens.numel() == 0 for tokens in sequences):
@@ -184,11 +236,12 @@ class DecoderForCausalLM(DecoderModule):
         def attend(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
             parts = zip(
                 query.split(lengths, dim=-2), key.split(lengths, dim=-2),
-                value.split(lengths, dim=-2), cache, positions,
+                value.split(lengths, dim=-2), cache, cache_position.split(lengths),
             )
             return torch.cat([
-                standard_attention(q, k, v, layer_idx=layer_idx, cache=seq_cache,
-                                   cache_position=pos, scale=scale, attention_mask=None, metadata=None)
+                attention_kernel(q, k, v, layer_idx=layer_idx, cache=seq_cache,
+                                 cache_position=pos, scale=scale,
+                                 attention_mask=None, metadata=None)
                 for q, k, v, seq_cache, pos in parts
             ], dim=-2)
 
@@ -196,7 +249,7 @@ class DecoderForCausalLM(DecoderModule):
             input_ids, past_key_values=caches, use_cache=True, cache_position=position_ids,
             attention_kernel=attend,
         )
-        indices = torch.tensor(last_indices, device=device)
+        indices = torch.tensor(last_indices, device=output.last_hidden_state.device)
         hidden = output.last_hidden_state[0].index_select(0, indices).unsqueeze(1)
         return CausalLMOutput(logits=self.compute_logits(hidden), past_key_values=caches)
 

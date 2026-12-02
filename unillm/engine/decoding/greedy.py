@@ -4,9 +4,6 @@ import torch
 
 from ...config import EngineConfig
 from ...layers.variants import configure_layers
-from ...models.checkpoint import resolve_checkpoint
-from ...models.config import ModelConfig
-from ...utils.tokenizer import load_tokenizer
 
 
 def generation_device(name: str) -> torch.device:
@@ -17,8 +14,15 @@ def generation_device(name: str) -> torch.device:
 
 
 def load_model(checkpoint, config, device, engine):
+    if engine.parallelism == "expert" and config.model_type != "qwen3_moe":
+        raise ValueError("expert parallelism requires a MoE checkpoint, such as Qwen3 MoE")
     if config.model_type == "qwen3":
         from ...models.qwen3 import Qwen3ForCausalLM as model_class
+    elif config.model_type == "qwen3_moe":
+        from ...models.qwen3_moe import Qwen3MoEForCausalLM as model_class
+
+        if engine.mlp != "separate":
+            raise ValueError("Qwen3 MoE requires the separate MLP selection")
     elif config.model_type == "llama":
         from ...models.llama3 import LlamaForCausalLM as model_class
     else:
@@ -34,10 +38,24 @@ def load_model(checkpoint, config, device, engine):
         qkv_projection=qkv_projection,
     )
     configure_layers(model, engine)
-    model = model.to(device).eval()
-    if config.tie_word_embeddings and engine.embedding == engine.lm_head:
+    if engine.parallelism == "expert":
+        from ...models.qwen3_moe import shard_experts
+
+        shard_experts(model)
+    quantized = engine.compression.weight_quantization == "int8"
+    if quantized:
+        from ..compression.weights import quantize_model
+
+        quantize_model(model)
+    if engine.parallelism == "pipeline":
+        from ..parallelism.pipeline import place_pipeline
+
+        model = place_pipeline(model, device)
+    else:
+        model = model.to(device)
+    if not quantized and config.tie_word_embeddings and engine.embedding == engine.lm_head:
         model.lm_head.weight = model.model.embed_tokens.weight
-    return model
+    return model.eval()
 
 
 def validate_token_budget(input_ids, max_new_tokens, config):
@@ -96,23 +114,7 @@ def greedy_batch(model, sequences, max_new_tokens, *, packed, pad_id):
 
 
 def complete(engine: EngineConfig, prompt: str, max_new_tokens: int, *, device=None) -> str:
-    device = generation_device(engine.device) if device is None else device
-    checkpoint = resolve_checkpoint(engine.model_id)
-    config = ModelConfig.from_directory(checkpoint)
-    tokenizer = load_tokenizer(engine.model_id)
-    input_ids = tokenizer(prompt, return_tensors="pt").input_ids
-    validate_token_budget(input_ids, max_new_tokens, config)
-    model = load_model(checkpoint, config, device, engine)
-    eos_ids = config.eos_token_id
-    if isinstance(eos_ids, int):
-        eos_ids = [eos_ids]
-    stop_ids = set(eos_ids or ())
-    if tokenizer.eos_token_id is not None:
-        stop_ids.add(tokenizer.eos_token_id)
+    from ..runner import InferenceEngine
 
-    with torch.inference_mode():
-        generated = list(greedy_tokens(
-            model, input_ids.to(device), max_new_tokens, stop_ids,
-            packed=engine.input_layout == "packed",
-        ))
-    return tokenizer.decode(generated, skip_special_tokens=True)
+    with InferenceEngine.from_pretrained(engine, device=device) as runner:
+        return runner.generate([prompt], max_new_tokens)[0]

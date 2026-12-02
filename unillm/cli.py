@@ -1,12 +1,32 @@
-"""Command-line interface for one prompt and one completion."""
+"""Command-line interface for UniLLM request batches."""
 
 import argparse
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from xml.etree import ElementTree
 
 from .config import EngineConfig, LAYER_CHOICES
-from .engine.attention import QKVProjection
+from .engine.attention import AttentionBackend, QKVProjection
+from .engine.compression import CompressionConfig
+from .engine.kv_cache import KVCacheAllocation
+from .engine.parallelism import ParallelismStrategy
+from .engine.prefix import PrefixStrategy
+from .engine.scheduler import SchedulerStrategy
+
+
+ENGINE_ENUMS = {
+    "scheduler": SchedulerStrategy,
+    "kv_cache": KVCacheAllocation,
+    "prefix": PrefixStrategy,
+    "attention": AttentionBackend,
+    "parallelism": ParallelismStrategy,
+}
+ENGINE_LIMITS = {
+    "max_batch_size", "max_step_tokens", "prefill_chunk_size",
+    "page_size", "max_cache_pages", "prefix_cache_entries",
+}
+COMPRESSION_FIELDS = {"weight_quantization", "kv_cache_quantization"}
 
 
 @dataclass(frozen=True)
@@ -20,7 +40,8 @@ def read_config(path: Path) -> GenerationRequest:
     if root.tag != "uni-llm" or root.attrib or (root.text or "").strip():
         raise ValueError("expected a <uni-llm> root with settings as child elements")
 
-    fields = {"model_id", "device", "max_new_tokens", *LAYER_CHOICES}
+    fields = {"model_id", "device", "max_new_tokens", *LAYER_CHOICES,
+              *ENGINE_ENUMS, *ENGINE_LIMITS, *COMPRESSION_FIELDS}
     settings = {}
     for child in root:
         if child.tag not in fields:
@@ -42,26 +63,44 @@ def read_config(path: Path) -> GenerationRequest:
         value = settings["qkv_projection"]
         if value in LAYER_CHOICES["qkv_projection"]:
             settings["qkv_projection"] = QKVProjection(value)
+    for name, enum in ENGINE_ENUMS.items():
+        if name in settings:
+            try:
+                settings[name] = enum(settings[name])
+            except ValueError:
+                raise ValueError(f"{name} must be one of: {', '.join(item.value for item in enum)}") from None
+    for name in ENGINE_LIMITS & settings.keys():
+        try:
+            settings[name] = int(settings[name])
+        except ValueError:
+            raise ValueError(f"{name} must be an integer") from None
+    compression = {}
+    for name in COMPRESSION_FIELDS & settings.keys():
+        value = settings.pop(name)
+        if value not in ("none", "int8"):
+            raise ValueError(f"{name} must be none or int8")
+        compression[name] = value if value != "none" else None
+    settings["compression"] = CompressionConfig(**compression)
     return GenerationRequest(EngineConfig(**settings), max_new_tokens)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="uni-llm", description=__doc__)
     parser.add_argument("--config", required=True, type=Path, help="Path to an XML config")
-    parser.add_argument("--prompt", required=True, help="Text to complete")
+    parser.add_argument("--prompt", required=True, action="append", help="Text to complete; repeat to batch")
     parser.add_argument("--out", default="-", help="Output file, or '-' or empty for stdout")
     args = parser.parse_args(argv)
 
-    if not args.prompt.strip():
-        parser.error("--prompt must contain text")
+    if any(not prompt.strip() for prompt in args.prompt):
+        parser.error("each --prompt must contain text")
     try:
         request = read_config(args.config)
     except (OSError, ElementTree.ParseError, ValueError) as error:
         parser.error(f"{args.config}: {error}")
 
     try:
-        from .engine.decoding.greedy import complete
         from .engine.parallelism.runtime import inference_device, is_primary
+        from .engine.runner import InferenceEngine
     except ImportError as error:
         parser.exit(
             1, f"uni-llm: install inference dependencies with pip install '.[inference]' ({error})\n"
@@ -69,7 +108,9 @@ def main(argv=None) -> int:
 
     try:
         with inference_device(request.engine.device) as device:
-            output = complete(request.engine, args.prompt, request.max_new_tokens, device=device)
+            with InferenceEngine.from_pretrained(request.engine, device=device) as runner:
+                outputs = runner.generate(args.prompt, request.max_new_tokens)
+            output = outputs[0] if len(outputs) == 1 else json.dumps(outputs, ensure_ascii=False)
             if is_primary():
                 if args.out in ("", "-"):
                     print(output)
