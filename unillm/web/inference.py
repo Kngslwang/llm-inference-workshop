@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from ..config import ENGINE_CHOICES, LAYER_CHOICES
+from ..engine.attention import AttentionBackend, QKVProjection
 from ..engine.decoding.cuda_graph import load_flash_kv
 from ..engine.decoding.greedy import load_model, validate_token_budget
 from ..engine.runner import InferenceEngine, PARALLEL_LAYER_VALUES
@@ -80,8 +81,7 @@ class GpuMemory:
 
 
 class InferenceService:
-    def __init__(self, engine, device, *, default_max_new_tokens=64):
-        self.engine = engine
+    def __init__(self, engine, device, *, default_max_new_tokens=64, optimized_defaults=False):
         self.device = device
         self.cuda_devices = torch.cuda.device_count() if self.device.type == "cuda" else 0
         self.hardware = torch.cuda.get_device_name(self.device) if self.cuda_devices else "CPU"
@@ -94,6 +94,19 @@ class InferenceService:
                 pass
             else:
                 self.flash_graph_available = True
+        if optimized_defaults and self.flash_graph_available:
+            # Match configs/qwen3-graph-optimized.xml for launches without an XML file.
+            engine = replace(
+                engine,
+                input_layout="packed",
+                qkv_projection=QKVProjection.PACKED,
+                rope="cached-fused",
+                rms_norm="compiled",
+                residual_norm="fused",
+                mlp="packed",
+                attention=AttentionBackend.FLASH_GRAPH,
+            )
+        self.engine = engine
         self.default_max_new_tokens = min(default_max_new_tokens, MAX_NEW_TOKENS)
         # An idle worker waits on the CPU. Use GPU collectives only for inference.
         self.command_group = dist.new_group(backend="gloo") if self.ranks > 1 else None

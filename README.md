@@ -2,10 +2,10 @@
 
 ## Idea
 
-LLM Inference Workshop is a hands-on tutorial built around the UniLLM
-engine. Run Qwen3-0.6B on a GPU, follow a request from prefill to decode,
-and measure what changes when you swap an attention kernel or a model
-layer.
+LLM Inference Workshop is a hands-on tutorial for running Qwen3-0.6B on
+a GPU. Follow a request from prefill to decode in a clickable pipeline,
+swap components in the UniLLM engine, and measure the effect on latency,
+throughput, and memory.
 
 ## Innovations
 
@@ -23,7 +23,7 @@ layer.
 
 ## How to use
 
-### 1. Run a baseline
+### 1. Open the playground
 
 Use Python 3.9 or later and CUDA-enabled PyTorch on an NVIDIA GPU. Run
 these commands from the repository root. The first run downloads the
@@ -31,34 +31,39 @@ Qwen3-0.6B checkpoint if it is missing from your cache.
 
 ```bash
 python -m pip install -r requirements.txt
-uni-llm --config configs/qwen3.xml --prompt "The capital of France is" --out -
+python -m unillm.web
 ```
 
-The baseline uses standard attention and a per-request KV cache. During
-**prefill**, the model reads the prompt and saves the keys and values.
-During **decode**, it reuses that history and processes one new token at
-a time. [Engine step](unillm/engine/runner.py#L224) ·
-[Standard attention](unillm/engine/attention/standard.py#L22)
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Click a component in
+the pipeline to change its implementation. Use **Prefill** to follow the
+prompt through the model and **Decode** to follow generation one token
+at a time. Enter prompts and run inference on the right. The performance
+panel shows throughput, latency, and GPU memory. **Reset** restores the
+startup settings.
 
-### 2. Try CUDA graph decoding in the playground
+With FlashAttention 2 available on a single-GPU launch, the playground
+starts with packed QKV, compiled RMSNorm, and CUDA graph decoding. When
+graph decoding is unavailable, it uses the baseline layers and standard
+attention. [Optimized preset](configs/qwen3-graph-optimized.xml)
+
+### 2. Compare eager attention and CUDA graph decoding
 
 Install a FlashAttention 2 build that matches your Python, PyTorch, and
-CUDA versions. Then start the playground with the same baseline.
+CUDA versions. Start the playground with the baseline XML.
 [FlashAttention releases](https://github.com/Dao-AILab/flash-attention/releases)
 
 ```bash
 python -m unillm.web --config configs/qwen3.xml
 ```
 
-Open [http://127.0.0.1:8765](http://127.0.0.1:8765) and try this experiment.
-
 1. Enter `The capital of France is`. Use **Add prompt** to enter
    `The capital of Spain is` and set the output limit to **32**.
 2. Run twice. The first run includes model loading. Use the warm run
    as your standard-attention result.
-3. Under **Engine choices**, set **Attention backend** to
-   **FlashAttention + CUDA graphs**. Keep the same prompts and limit.
-   Run once to warm the graph, then run again.
+3. In the pipeline diagram, click **Attention backend** and choose
+   **FlashAttention + CUDA graphs**. Switch to **Decode** to see where
+   the graph replays. Keep the same prompts and limit. Run once to warm
+   the graph, then run again.
 4. In **Compare runs**, look at **TTFT** (time to first token) and
    **TPOT** (time per output token after the first). Which changes more?
 
@@ -68,10 +73,16 @@ the graph replays during decode. If the browser stops early at an EOS
 token, use the fixed-length benchmark in the next lesson to compare
 equal amounts of work. [Batched KV attention and replay](unillm/engine/decoding/cuda_graph.py#L58)
 
-### 3. Measure one module at a time
+### 3. Run from the terminal
 
-Run a controlled comparison of packed and separate QKV on the optimized
-preset. The benchmark supplies the same prompt token IDs and requests
+Run a single prompt with the baseline and write the response to stdout.
+
+```bash
+uni-llm --config configs/qwen3.xml --prompt "The capital of France is" --out -
+```
+
+To measure one module at a time, compare packed and separate QKV on the
+optimized preset. The benchmark supplies the same prompt token IDs and requests
 exactly 32 output tokens for each prompt in both cases.
 
 ```bash

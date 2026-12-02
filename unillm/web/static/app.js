@@ -16,7 +16,7 @@ const fields = {
   input_layout: ["Input layout", {dense: "Dense tokens", packed: "Packed tokens"}],
   embedding: ["Token embedding", {dense: "Dense embedding", vocab_parallel: "Vocabulary parallel"}],
   qkv_projection: ["QKV projection", {separate: "Separate Q, K, V", packed: "Packed QKV", tensor_parallel: "Tensor parallel"}],
-  rope: ["RoPE", {standard: "Compute on demand", cached: "Cached sin/cos", "cached-fused": "Cached + compiled rotation", "cached-qk-fused": "Cached + fused Q/K RMSNorm and RoPE"}],
+  rope: ["Q/K norm + RoPE", {standard: "Compute on demand", cached: "Cached sin/cos", "cached-fused": "Cached + compiled rotation", "cached-qk-fused": "Cached + fused Q/K RMSNorm and RoPE"}],
   output_projection: ["Output projection", {dense: "Dense linear", row_parallel: "Row parallel"}],
   rms_norm: ["RMSNorm", {eager: "Eager", compiled: "Compiled"}],
   residual_norm: ["Residual norm", {separate: "Separate add + norm", fused: "Fused add + norm"}],
@@ -43,6 +43,8 @@ const tailMetrics = [
   ["ttof_ms", "TTOF"],
 ];
 const selects = {};
+const pipelineComponents = {};
+const componentControls = {};
 const metricValues = {};
 const history = [];
 const decimal = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
@@ -50,6 +52,9 @@ let server;
 let currentText = "";
 let promptId = 1;
 let beforeTensor;
+let phase = "prefill";
+let activeComponent;
+let initialSelections;
 const tensorLayers = {
   embedding: "vocab_parallel", qkv_projection: "tensor_parallel", output_projection: "row_parallel",
   mlp: "tensor_parallel", lm_head: "vocab_parallel",
@@ -60,6 +65,154 @@ function node(name, attrs, text) {
   for (const [key, value] of Object.entries(attrs || {})) element.setAttribute(key, value);
   if (text !== undefined) element.textContent = text;
   return element;
+}
+
+function pipelineRow(steps, connected = true) {
+  const row = node("div", {class: "pipeline-track"});
+  const list = node("ol", {
+    class: "pipeline-row" + (connected ? " pipeline-flow" : ""),
+    style: "--steps: " + steps.length,
+    role: "list",
+  });
+  for (const step of steps) {
+    const item = node("li");
+    if (typeof step === "string") {
+      const button = node("button", {
+        class: "pipeline-node pipeline-choice", type: "button", "aria-expanded": "false",
+        "data-component": step,
+      });
+      const value = node("span", {class: "pipeline-value"});
+      button.append(node("span", {class: "pipeline-label"}, fields[step][0]), value);
+      button.addEventListener("click", () => openComponent(step));
+      pipelineComponents[step] = {button, value, row};
+      item.append(button);
+    } else {
+      const [label, value, id] = step;
+      const fixed = node("div", {class: "pipeline-node"});
+      fixed.append(node("span", {class: "pipeline-label"}, label), node("span", {
+        class: "pipeline-value", ...(id ? {id} : {}),
+      }, value));
+      item.append(fixed);
+    }
+    list.append(item);
+  }
+  row.append(list);
+  return row;
+}
+
+function pipelineSection(theme, title, ...rows) {
+  const section = node("section", {class: "pipeline-section pipeline-" + theme, "aria-label": title});
+  section.append(node("h3", {}, title), ...rows);
+  return section;
+}
+
+function createPipeline() {
+  const phases = node("div", {class: "phase-toggle", role: "group", "aria-label": "View pipeline phase"});
+  for (const [key, label, description] of [
+    ["prefill", "Prefill", "Prompt chunks"], ["decode", "Decode", "One token per sequence"],
+  ]) {
+    const button = node("button", {type: "button", "data-phase": key, "aria-pressed": String(key === phase)});
+    button.append(node("strong", {}, label), node("small", {}, description));
+    phases.append(button);
+  }
+
+  const admission = pipelineSection("engine", "Request intake & scheduling",
+    pipelineRow([["API + tokenizer", "Prompt → token IDs"], ["Request queues", "Waiting and active requests"]]),
+    pipelineRow(["scheduler", "prefix"], false));
+  const runner = pipelineSection("runner", "Batch construction & model runner",
+    pipelineRow(["input_layout", "parallelism", "weight_quantization"], false));
+  const model = pipelineSection("model", "Model execution",
+    phases,
+    node("p", {id: "phaseInput", class: "pipeline-phase-note", "aria-live": "polite"}),
+    pipelineRow(["embedding", "graph_scope"], false),
+    node("h4", {}, "Transformer block · repeated per layer"),
+    pipelineRow(["rms_norm", "qkv_projection", "rope"]),
+    pipelineRow(["attention"], false),
+    pipelineSection("cache", "Attention ↔ KV cache",
+      pipelineRow(["kv_cache", "kv_cache_quantization"], false),
+      node("p", {id: "phaseCache", class: "pipeline-phase-note"})),
+    pipelineRow(["output_projection", "residual_norm", "mlp"]),
+    pipelineRow([["Residual add", "Pass to the next layer"]], false));
+  const output = pipelineSection("output", "Token selection & streaming",
+    pipelineRow([["Final RMSNorm", "", "finalNorm"], "lm_head", ["Token selection", "Greedy argmax"]]),
+    pipelineRow([["Stop check", "EOS or output token limit"], ["Detokenize + stream", "Token IDs → visible text"]]),
+    node("p", {id: "phaseOutput", class: "pipeline-phase-note"}));
+  const pipeline = byId("pipeline");
+  pipeline.replaceChildren(admission, runner, model, output);
+  pipeline.setAttribute("aria-busy", "false");
+}
+
+const editor = node("div", {id: "componentEditor", class: "component-editor"});
+const editorNote = node("p", {id: "editorNote", class: "pipeline-phase-note", role: "status"});
+const closeEditor = node("button", {
+  type: "button", class: "text-button", "aria-label": "Close component settings",
+}, "Close");
+
+function openComponent(key) {
+  if (activeComponent === key) {
+    hideEditor();
+    return;
+  }
+  if (activeComponent) hideEditor(false);
+  activeComponent = key;
+  const {button, row} = pipelineComponents[key];
+  const select = selects[key];
+  editor.replaceChildren(componentControls[key], closeEditor, editorNote);
+  row.append(editor);
+  button.setAttribute("aria-expanded", "true");
+  button.setAttribute("aria-controls", editor.id);
+  updateEditorNote();
+  (select.disabled ? closeEditor : select).focus();
+}
+
+function hideEditor(restoreFocus = true) {
+  if (!activeComponent) return;
+  const {button} = pipelineComponents[activeComponent];
+  button.setAttribute("aria-expanded", "false");
+  button.removeAttribute("aria-controls");
+  editor.remove();
+  activeComponent = undefined;
+  if (restoreFocus) button.focus();
+}
+
+function updateEditorNote() {
+  if (!activeComponent) return;
+  const key = activeComponent;
+  const select = selects[key];
+  let explanation = "";
+  if (select.disabled) {
+    explanation = key === "graph_scope" ? "Select FlashAttention + CUDA graphs to enable capture scope."
+      : "Tensor parallelism controls this layer.";
+  } else if (key === "input_layout" && phase === "decode" && selects.attention.value === "flash-graph") {
+    explanation = "CUDA graph decode batches one token per active sequence. This choice applies to eager forwards.";
+  }
+  editorNote.textContent = explanation;
+  editorNote.hidden = !explanation;
+  select.setAttribute("aria-describedby", editorNote.id);
+}
+
+function updatePipeline() {
+  byId("pipeline").dataset.view = phase;
+  const graph = selects.attention.value === "flash-graph";
+  for (const [key, {button, value}] of Object.entries(pipelineComponents)) {
+    const selected = selects[key].value;
+    const inactive = key === "graph_scope" && !graph;
+    value.textContent = inactive ? "Inactive" : fields[key][1][selected];
+    button.classList.toggle("pipeline-changed", selected !== initialSelections[key]);
+    button.classList.toggle("pipeline-inactive", inactive);
+  }
+  byId("finalNorm").textContent = fields.rms_norm[1][selects.rms_norm.value];
+  const prefill = phase === "prefill";
+  byId("phaseInput").textContent = prefill
+    ? "Process uncached prompt chunks." + (graph ? " FlashAttention runs eagerly during prefill." : "")
+    : "Process one new token per active sequence." + (graph ? " CUDA graphs capture and replay the decode batch." : "");
+  byId("phaseCache").textContent = prefill
+    ? "Read any reused prefix and write prompt keys and values."
+    : "Read cached history and append the current keys and values.";
+  byId("phaseOutput").textContent = prefill
+    ? "↓ Emit the first token after the final prompt chunk, then begin decode."
+    : "↺ Emit a token and repeat decode until EOS or the token limit.";
+  updateEditorNote();
 }
 
 function status(message, state = "") {
@@ -102,9 +255,9 @@ function updateHistory() {
   byId("comparison").hidden = history.length === 0;
   const rows = history.slice(0, 8).map(({selected, values, requests}) => {
     const row = node("tr");
-    const changes = Object.entries(selected).filter(([key, value]) => value !== server.options[key][0]);
+    const changes = Object.entries(selected).filter(([key, value]) => value !== initialSelections[key]);
     const names = ([key, value]) => fields[key][0] + ": " + fields[key][1][value];
-    const label = changes.length ? changes.map(names).join(" · ") : "Dense baseline";
+    const label = changes.length ? changes.map(names).join(" · ") : "Server defaults";
     const batch = requests.length > 1 ? requests.length + " prompts · " : "";
     row.append(node("td", {title: Object.entries(selected).map(names).join(" · ")}, batch + label));
     for (const [key] of metrics) row.append(node("td", {}, valueText(key, values[key])));
@@ -159,6 +312,10 @@ async function workloadGroup(job) {
   return JSON.stringify([fingerprint, job.max_new_tokens, job.selections]);
 }
 
+function currentSelections() {
+  return Object.fromEntries(Object.entries(selects).map(([key, control]) => [key, control.value]));
+}
+
 function reset() {
   beforeTensor = undefined;
   for (const key of Object.keys(tensorLayers)) selects[key].disabled = false;
@@ -169,6 +326,8 @@ function reset() {
   }
   syncTensor();
   syncGraphScope();
+  initialSelections ??= currentSelections();
+  updatePipeline();
 }
 
 function unsupported(key, value) {
@@ -232,6 +391,7 @@ function settingsChanged(event) {
   }
   syncTensor();
   syncGraphScope();
+  updatePipeline();
 }
 
 function updatePromptControls() {
@@ -278,10 +438,11 @@ async function connect() {
     wrap.append(select);
     const control = node("label", {class: "option", for: key}, label);
     control.append(wrap);
-    byId(key in engineFields ? "engineSelectors" : "selectors").append(control);
+    componentControls[key] = control;
     select.addEventListener("change", settingsChanged);
     selects[key] = select;
   }
+  createPipeline();
   reset();
   const model = byId("modelName");
   model.textContent = server.model.split("/").filter(Boolean).pop() || server.model;
@@ -357,7 +518,7 @@ async function run(event) {
   event.preventDefault();
   if (!server || byId("runButton").disabled) return;
   const clicked = performance.now();
-  const chosen = Object.fromEntries(Object.entries(selects).map(([key, control]) => [key, control.value]));
+  const chosen = currentSelections();
   const prompts = Array.from(byId("promptList").querySelectorAll("textarea"), (control) => control.value);
   const job = {prompts, max_new_tokens: Number(byId("limit").value), selections: chosen};
   byId("runButton").disabled = true;
@@ -425,6 +586,19 @@ async function run(event) {
 createMetrics();
 byId("runForm").addEventListener("submit", run);
 byId("resetButton").addEventListener("click", reset);
+closeEditor.addEventListener("click", () => hideEditor());
+byId("pipeline").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && activeComponent) hideEditor();
+});
+byId("pipeline").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-phase]");
+  if (!button) return;
+  phase = button.dataset.phase;
+  for (const toggle of byId("pipeline").querySelectorAll("[data-phase]")) {
+    toggle.setAttribute("aria-pressed", String(toggle === button));
+  }
+  updatePipeline();
+});
 byId("addPrompt").addEventListener("click", addPrompt);
 byId("clearButton").addEventListener("click", () => {
   history.length = 0;
@@ -444,4 +618,7 @@ connect().catch((error) => {
   byId("connection").lastElementChild.textContent = "Server unavailable";
   byId("error").textContent = error.message;
   byId("error").hidden = false;
+  byId("pipeline").setAttribute("aria-busy", "false");
+  const placeholder = byId("pipelineStatus");
+  if (placeholder) placeholder.textContent = "Component settings are unavailable.";
 });

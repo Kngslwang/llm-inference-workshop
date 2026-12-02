@@ -157,7 +157,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, help="XML file for the initial layer and engine selections")
+    parser.add_argument("--config", type=Path,
+                        help="XML file for the initial selections (defaults to optimized settings when available)")
     parser.add_argument("--model", help="Override the model ID or local checkpoint path")
     parser.add_argument("--device", help="Override the inference device")
     parser.add_argument("--rope", choices=LAYER_CHOICES["rope"], help="Set the initial RoPE selection")
@@ -169,17 +170,21 @@ def main():
             raise ValueError("port must be between 0 and 65535")
         request = read_config(args.config) if args.config else None
         engine = request.engine if request else EngineConfig()
-        engine = replace(engine, model_id=args.model or engine.model_id,
-                         device=args.device or engine.device, rope=args.rope or engine.rope,
-                         graph_scope=args.graph_scope or engine.graph_scope)
+        engine = replace(engine, model_id=args.model or engine.model_id, device=args.device or engine.device)
         from ..engine.parallelism.runtime import inference_device, is_primary
         from .inference import InferenceService
 
         with inference_device(engine.device) as device:
             service = InferenceService(
                 engine, device, default_max_new_tokens=request.max_new_tokens if request else 64,
+                optimized_defaults=request is None,
             )
             try:
+                service.engine = replace(
+                    service.engine,
+                    rope=args.rope or service.engine.rope,
+                    graph_scope=args.graph_scope or service.engine.graph_scope,
+                )
                 if not is_primary():
                     service.work()
                     return

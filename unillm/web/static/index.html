@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>LLM Inference Workshop</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
@@ -29,56 +29,61 @@
     </div>
 
     <div class="workspace">
-      <form id="runForm" class="panel controls">
+      <section class="panel pipeline-panel" aria-labelledby="pipelineTitle">
         <div class="panel-header">
-          <h2>Configuration</h2>
+          <div>
+            <h2 id="pipelineTitle">Inference pipeline</h2>
+            <p class="panel-description">Select a component to change its implementation.</p>
+          </div>
           <button type="button" class="text-button" id="resetButton" disabled>Reset</button>
         </div>
-        <details class="settings-section" open>
-          <summary>Engine choices</summary>
-          <div class="option-grid" id="engineSelectors"></div>
+        <div class="pipeline" id="pipeline" aria-busy="true">
+          <p id="pipelineStatus" role="status">Loading available components…</p>
+        </div>
+        <div class="pipeline-notes">
           <p class="hint" id="engineHint"></p>
-        </details>
-        <details class="settings-section" open>
-          <summary>Model layers</summary>
-          <div class="option-grid" id="selectors"></div>
-        </details>
-        <p class="hint" id="deviceHint"></p>
-        <div class="prompt-control">
-          <div class="prompt-toolbar">
-            <h3>Prompts</h3>
-            <button type="button" class="text-button" id="addPrompt" disabled>Add prompt</button>
-          </div>
-          <div class="prompt-list" id="promptList">
-            <div class="prompt-entry">
-              <label for="prompt">Prompt 1</label>
-              <textarea id="prompt" name="prompt" required maxlength="12000" rows="3">Explain the difference between prefill and decoding in an LLM inference engine.</textarea>
-            </div>
-          </div>
+          <p class="hint" id="deviceHint"></p>
         </div>
-        <div class="actions">
-          <label class="limit" for="limit">Max tokens per prompt
-            <input id="limit" name="limit" type="number" min="1" max="256" value="64" required>
-          </label>
-          <button class="run-button" id="runButton" type="submit" disabled>
-            <span class="play" aria-hidden="true"></span><span>Run inference</span>
-          </button>
-        </div>
-      </form>
+      </section>
 
-      <section class="results" aria-label="Inference results">
-        <section class="panel output-panel" aria-labelledby="output-title">
-          <div class="panel-header">
-            <h2 id="output-title">Generated output</h2>
-            <div class="output-actions">
-              <span class="subtle" id="prefixSummary" hidden></span>
-              <span class="run-status" id="runStatus" role="status">Ready</span>
-              <button type="button" class="text-button" id="copyButton" disabled>Copy</button>
-            </div>
-          </div>
-          <p class="error" id="error" role="alert" hidden></p>
-          <div class="output" id="output" tabindex="0" aria-label="Generated text">
-            <span class="placeholder">Your model’s response will appear here as it generates.</span>
+      <div class="workbench">
+        <section class="panel io-panel" aria-label="Prompts and generated output">
+          <div class="io-grid">
+            <form id="runForm">
+              <div class="panel-header">
+                <h2>Prompts</h2>
+                <button type="button" class="text-button" id="addPrompt" disabled>Add prompt</button>
+              </div>
+              <div class="prompt-list" id="promptList">
+                <div class="prompt-entry">
+                  <label for="prompt">Prompt 1</label>
+                  <textarea id="prompt" name="prompt" required maxlength="12000" rows="3">Explain the difference between prefill and decoding in an LLM inference engine.</textarea>
+                </div>
+              </div>
+              <div class="actions">
+                <label class="limit" for="limit">Max tokens per prompt
+                  <input id="limit" name="limit" type="number" min="1" max="256" value="64" required>
+                </label>
+                <button class="run-button" id="runButton" type="submit" disabled>
+                  <span class="play" aria-hidden="true"></span><span>Run inference</span>
+                </button>
+              </div>
+            </form>
+
+            <section class="output-panel" aria-labelledby="output-title">
+              <div class="panel-header">
+                <h2 id="output-title">Generated output</h2>
+                <div class="output-actions">
+                  <span class="run-status" id="runStatus" role="status">Ready</span>
+                  <button type="button" class="text-button" id="copyButton" disabled>Copy</button>
+                </div>
+              </div>
+              <p class="subtle prefix-summary" id="prefixSummary" hidden></p>
+              <p class="error" id="error" role="alert" hidden></p>
+              <div class="output" id="output" tabindex="0" aria-label="Generated text">
+                <span class="placeholder">Your model’s response will appear here as it generates.</span>
+              </div>
+            </section>
           </div>
         </section>
 
@@ -86,31 +91,31 @@
           <div class="panel-header"><h2 id="metrics-title">Performance</h2><span class="subtle">Latest run</span></div>
           <dl id="metrics" class="metrics"></dl>
         </section>
-      </section>
-    </div>
 
-    <section class="panel comparison" id="distribution" aria-labelledby="distribution-title" hidden>
-      <div class="panel-header">
-        <h2 id="distribution-title">Latency percentiles</h2>
-        <span class="subtle" id="sampleCount"></span>
+        <section class="panel comparison" id="distribution" aria-labelledby="distribution-title" hidden>
+          <div class="panel-header">
+            <h2 id="distribution-title">Latency percentiles</h2>
+            <span class="subtle" id="sampleCount"></span>
+          </div>
+          <div class="table-scroll"><table>
+            <thead><tr>
+              <th scope="col">Metric</th><th scope="col">Samples</th><th scope="col">Mean</th>
+              <th scope="col">P50</th><th scope="col">P90</th><th scope="col">P95</th><th scope="col">P99</th>
+            </tr></thead>
+            <tbody id="distributionRows"></tbody>
+          </table></div>
+          <p class="distribution-note" id="distributionNote"></p>
+        </section>
+
+        <section class="panel comparison" id="comparison" aria-labelledby="comparison-title" hidden>
+          <div class="panel-header"><h2 id="comparison-title">Compare runs</h2><button type="button" class="text-button" id="clearButton">Clear</button></div>
+          <div class="table-scroll"><table>
+            <thead id="historyHead"></thead>
+            <tbody id="history"></tbody>
+          </table></div>
+        </section>
       </div>
-      <div class="table-scroll"><table>
-        <thead><tr>
-          <th scope="col">Metric</th><th scope="col">Samples</th><th scope="col">Mean</th>
-          <th scope="col">P50</th><th scope="col">P90</th><th scope="col">P95</th><th scope="col">P99</th>
-        </tr></thead>
-        <tbody id="distributionRows"></tbody>
-      </table></div>
-      <p class="distribution-note" id="distributionNote"></p>
-    </section>
-
-    <section class="panel comparison" id="comparison" aria-labelledby="comparison-title" hidden>
-      <div class="panel-header"><h2 id="comparison-title">Compare runs</h2><button type="button" class="text-button" id="clearButton">Clear</button></div>
-      <div class="table-scroll"><table>
-        <thead id="historyHead"></thead>
-        <tbody id="history"></tbody>
-      </table></div>
-    </section>
+    </div>
   </main>
 </body>
 </html>
