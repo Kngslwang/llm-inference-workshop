@@ -184,10 +184,10 @@ def main() -> None:
                            help="Compare the default baseline with one layer changed at a time")
     parser.add_argument("--warmup", type=positive_int, default=2)
     parser.add_argument("--runs", type=positive_int, default=5)
-    parser.add_argument("--detailed", action="store_true", help="Print P50/P90/P95/P99, request and total token throughput")
+    parser.add_argument("--detailed", action="store_true", help="Print latency distributions and additional throughput metrics")
     parser.add_argument("--slo-ttft-ms", type=positive_ms, help="Maximum TTFT for goodput")
     parser.add_argument("--slo-tpot-ms", type=positive_ms, help="Maximum TPOT for goodput")
-    parser.add_argument("--slo-latency-ms", type=positive_ms, help="Maximum server latency for goodput")
+    parser.add_argument("--slo-latency-ms", type=positive_ms, help="Maximum request latency for goodput")
     parser.add_argument("--output-tokens", type=positive_int)
     parser.add_argument("--batch-size", type=positive_int, default=1, help="Preview batch size")
     parser.add_argument("--input-tokens", type=positive_int, help="Preview prompt length")
@@ -209,6 +209,7 @@ def main() -> None:
     servers.add_argument("--timeout", type=positive_int, default=120, help="HTTP request timeout in seconds")
     servers.add_argument("--startup-timeout", type=positive_int, default=300)
     servers.add_argument("--json-out", type=Path, help="Save serving comparison metrics as JSON")
+    servers.add_argument("--gpu-metrics-device", help="Sample one physical NVIDIA GPU by nvidia-smi index or UUID")
     args = parser.parse_args()
 
     if args.compare_serving:
@@ -236,7 +237,7 @@ def main() -> None:
         return
 
     if any((args.backends, args.selection, args.launch_defaults, args.vllm_python,
-            args.sglang_python, args.nano_python, args.nano_vllm_url, args.json_out)):
+            args.sglang_python, args.nano_python, args.nano_vllm_url, args.json_out, args.gpu_metrics_device)):
         parser.error("serving options require --compare-serving")
     if args.config:
         if not args.prompt or any(not prompt.strip() for prompt in [args.prompt, *args.extra_prompt]):

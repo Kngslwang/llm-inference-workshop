@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from ..config import ENGINE_CHOICES, LAYER_CHOICES
+from ..engine.decoding.cuda_graph import load_flash_kv
 from ..engine.decoding.greedy import load_model, validate_token_budget
 from ..engine.runner import InferenceEngine, PARALLEL_LAYER_VALUES
 from ..metrics import generation_metrics, percentile
@@ -85,6 +86,14 @@ class InferenceService:
         self.cuda_devices = torch.cuda.device_count() if self.device.type == "cuda" else 0
         self.hardware = torch.cuda.get_device_name(self.device) if self.cuda_devices else "CPU"
         self.ranks = dist.get_world_size() if dist.is_initialized() else 1
+        self.flash_graph_available = False
+        if self.device.type == "cuda" and self.ranks == 1:
+            try:
+                load_flash_kv()
+            except ValueError:
+                pass
+            else:
+                self.flash_graph_available = True
         self.default_max_new_tokens = min(default_max_new_tokens, MAX_NEW_TOKENS)
         # An idle worker waits on the CPU. Use GPU collectives only for inference.
         self.command_group = dist.new_group(backend="gloo") if self.ranks > 1 else None
@@ -103,6 +112,7 @@ class InferenceService:
             "device": self.hardware,
             "ranks": self.ranks,
             "cuda_devices": self.cuda_devices,
+            "flash_graph_available": self.flash_graph_available,
             "expert_compatible": (self.config.model_type == "qwen3_moe" if self.config is not None else
                                   False if self.engine.model_id == QWEN3_0_6B else None),
             "max_new_tokens": MAX_NEW_TOKENS,
@@ -254,15 +264,16 @@ class InferenceService:
                     run.reused_tokens = event.reused_tokens
                     if event.finished:
                         run.finished_ms = arrived
-                    if event.token_id is None:
-                        continue
-                    run.times.append(arrived)
-                    run.output.append(event.token_id)
-                    if primary:
-                        text = self.tokenizer.decode(run.output, skip_special_tokens=True).rstrip("\ufffd")
-                        if text != run.text:
-                            emit({"type": "output", "text": text, "index": run.index})
-                            run.text = text
+                    if event.token_id is not None:
+                        run.times.append(arrived)
+                        run.output.append(event.token_id)
+                        if primary:
+                            text = self.tokenizer.decode(run.output, skip_special_tokens=True).rstrip("\ufffd")
+                            if text != run.text:
+                                emit({"type": "output", "text": text, "index": run.index})
+                                run.text = text
+                    if primary and event.finished:
+                        emit({"type": "request_done", "index": run.index})
             elapsed = (perf_counter() - start) * 1000
 
         peak = mean_memory = None

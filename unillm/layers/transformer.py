@@ -10,13 +10,18 @@ from ..engine.attention import QKVProjection
 from .projection import PackedQKVLinear
 
 
+def _rms_norm(hidden, weight, eps):
+    fp32 = hidden.float()
+    norm = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
+    return weight * norm.to(hidden.dtype)
+
+
 def _add_rms_norm(hidden, residual, weight, eps):
     residual = hidden + residual
-    fp32 = residual.float()
-    norm = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
-    return weight * norm.to(residual.dtype), residual
+    return _rms_norm(residual, weight, eps), residual
 
 
+_compiled_rms_norm = torch.compile(_rms_norm, dynamic=True)
 _compiled_add_rms_norm = torch.compile(_add_rms_norm, dynamic=True)
 
 
@@ -25,11 +30,11 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(width))
         self.eps = eps
+        self.use_compiled = False
 
     def forward(self, hidden):
-        fp32 = hidden.float()
-        normalized = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + self.eps).rsqrt()
-        return self.weight * normalized.to(hidden.dtype)
+        normalize = _compiled_rms_norm if self.use_compiled and hidden.is_cuda else _rms_norm
+        return normalize(hidden, self.weight, self.eps)
 
     def add_and_normalize(self, hidden, residual):
         fused = _compiled_add_rms_norm if hidden.is_cuda else _add_rms_norm
@@ -81,6 +86,11 @@ def apply_rotary(hidden, position_embeddings):
     return hidden * cosine.unsqueeze(1) + rotated * sine.unsqueeze(1)
 
 
+@torch.compile(dynamic=True)
+def _compiled_rotary_pair(query, key, position_embeddings):
+    return apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
+
+
 class GatedMLP(nn.Module):
     def __init__(self, config, *, bias):
         super().__init__()
@@ -102,6 +112,7 @@ class GroupedQueryAttention(nn.Module):
             config.hidden_size // config.num_attention_heads
         )
         self.scale = self.head_dim ** -0.5
+        self.fuse_rotary = False
         query_width = config.num_attention_heads * self.head_dim
         kv_width = config.num_key_value_heads * self.head_dim
         self.qkv_projection = QKVProjection(qkv_projection)
@@ -130,10 +141,12 @@ class GroupedQueryAttention(nn.Module):
         query = self.q_norm(self._split_heads(query))
         key = self.k_norm(self._split_heads(key))
         value = self._split_heads(value)
+        if self.fuse_rotary and hidden.is_cuda:
+            query, key = _compiled_rotary_pair(query, key, position_embeddings)
+        else:
+            query, key = apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
         attended = attention_kernel(
-            apply_rotary(query, position_embeddings),
-            apply_rotary(key, position_embeddings),
-            value, layer_idx=self.layer_idx, scale=self.scale, **kernel_kwargs,
+            query, key, value, layer_idx=self.layer_idx, scale=self.scale, **kernel_kwargs,
         )
         return self.o_proj(attended.transpose(1, 2).flatten(-2))
 

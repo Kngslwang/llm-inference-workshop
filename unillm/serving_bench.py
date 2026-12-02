@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryFile
+from statistics import mean, pstdev
 from time import monotonic, perf_counter, sleep
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -30,6 +31,7 @@ class BatchTiming:
     chunks: list[list[float]]
     elapsed_ms: float = 0
     counts: tuple = ()
+    finished_ms: dict = field(default_factory=dict)
 
 
 def get_json(url, timeout):
@@ -104,6 +106,8 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
                     raise RuntimeError(message["message"])
                 if message["type"] == "output":
                     add_chunk(timing, message.get("index", 0), message["text"], started)
+                if message["type"] == "request_done":
+                    timing.finished_ms[message["index"]] = (perf_counter() - started) * 1000
                 if message["type"] == "done":
                     timing.elapsed_ms = (perf_counter() - started) * 1000
                     metrics = message["metrics"]
@@ -112,6 +116,8 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
                     timing.counts = tuple(item["output_tokens"] for item in message["requests"])
                     if timing.counts != (limit,) * len(tokens):
                         raise RuntimeError(f"UniLLM did not return {limit} tokens for every prompt")
+                    # The server releases its inference lock before closing the response.
+                    response.read()
                     return timing
             raise RuntimeError("UniLLM stream closed without a result")
 
@@ -127,6 +133,7 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
                 add_chunk(timing, index, choice.get("text"), started)
                 if choice.get("finish_reason"):
                     finished[index] = choice["finish_reason"]
+                    timing.finished_ms[index] = (perf_counter() - started) * 1000
         timing.elapsed_ms = (perf_counter() - started) * 1000
 
     if usage is not None:
@@ -238,36 +245,105 @@ def launch(backend, args, engine):
             stop_process(process)
 
 
+def distribution(values):
+    return {
+        "samples": len(values),
+        "mean": mean(values) if values else None,
+        "stddev": pstdev(values) if values else None,
+        "min": min(values, default=None),
+        "max": max(values, default=None),
+        **{f"p{cutoff}": percentile(values, cutoff / 100) for cutoff in (50, 90, 95, 99)},
+    }
+
+
+@contextmanager
+def sample_gpu(device, result):
+    if device is None:
+        yield
+        return
+    with TemporaryFile() as log:
+        try:
+            process = subprocess.Popen([
+                "nvidia-smi", "--id=" + device,
+                "--query-gpu=memory.used,utilization.gpu,power.draw",
+                "--format=csv,noheader,nounits", "--loop-ms=100",
+            ], stdout=log, stderr=subprocess.STDOUT)
+        except OSError as error:
+            result["gpu_error"] = str(error)
+            yield
+            return
+        try:
+            yield
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            log.seek(0)
+            rows = []
+            for line in log.read().decode(errors="replace").splitlines():
+                fields = [field.strip() for field in line.split(",")]
+                if len(fields) == 3:
+                    rows.append([float(field) if field.replace(".", "", 1).isdigit() else None
+                                 for field in fields])
+            if not rows:
+                result["gpu_error"] = "nvidia-smi returned no samples. Check the device index or UUID."
+            else:
+                memory, utilization, power = ([value for value in column if value is not None]
+                                              for column in zip(*rows))
+                result["gpu"] = {
+                    "device": device, "samples": len(rows), "interval_ms": 100,
+                    "peak_memory_mib": max(memory, default=None),
+                    "mean_memory_mib": mean(memory) if memory else None,
+                    "mean_utilization_pct": mean(utilization) if utilization else None,
+                    "mean_power_w": mean(power) if power else None,
+                }
+
+
 def summarize(samples, input_tokens, targets):
-    ttft, tpot, gaps, end_to_end = [], [], [], []
+    ttft, ttst, tpot, gaps, end_to_end, request_end, last_text, per_user = ([] for _ in range(8))
     output_tokens = valid = 0
     for sample in samples:
         end_to_end.append(sample.elapsed_ms)
-        for arrivals, count in zip(sample.chunks, sample.counts):
+        for index, (arrivals, count) in enumerate(zip(sample.chunks, sample.counts)):
             first = arrivals[0] if arrivals else None
             per_output = (arrivals[-1] - first) / (count - 1) if len(arrivals) > 1 and count > 1 else None
+            finish = sample.finished_ms.get(index)
             if first is not None:
                 ttft.append(first)
+                last_text.append(arrivals[-1])
+            if len(arrivals) > 1:
+                ttst.append(arrivals[1])
             if per_output is not None:
                 tpot.append(per_output)
+            if finish:
+                request_end.append(finish)
+                per_user.append(count * 1000 / finish)
             gaps.extend(later - earlier for earlier, later in zip(arrivals, arrivals[1:]))
-            values = {"ttft_ms": first, "tpot_ms": per_output, "latency_ms": sample.elapsed_ms}
+            values = {"ttft_ms": first, "tpot_ms": 0 if count == 1 else per_output, "latency_ms": finish}
             if targets and all(values[key] is not None and values[key] <= limit for key, limit in targets.items()):
                 valid += 1
             output_tokens += count
 
     duration = sum(end_to_end) / 1000
     requests = sum(len(sample.counts) for sample in samples)
+    total_input_tokens = input_tokens * len(samples)
     return {
-        "requests": requests, "batches": len(samples), "output_tokens": output_tokens,
+        "requests": requests, "batches": len(samples), "input_tokens": total_input_tokens,
+        "output_tokens": output_tokens, "duration_s": duration,
         "request_throughput": requests / duration, "output_throughput": output_tokens / duration,
-        "total_throughput": (input_tokens * len(samples) + output_tokens) / duration,
+        "input_throughput": total_input_tokens / duration,
+        "total_throughput": (total_input_tokens + output_tokens) / duration,
+        "per_request_output_throughput": distribution(per_user),
         "goodput": valid / duration if targets else None,
+        "slo_attainment_pct": valid * 100 / requests if targets else None,
         "latency": {
-            name: {"samples": len(values), **{
-                f"p{cutoff}": percentile(values, cutoff / 100) for cutoff in (50, 90, 95, 99)
-            }} for name, values in (
-                ("ttft", ttft), ("tpot", tpot), ("chunk_gap", gaps), ("e2e", end_to_end),
+            name: distribution(values) for name, values in (
+                ("ttft", ttft), ("ttst", ttst), ("tpot", tpot), ("chunk_gap", gaps),
+                ("last_text", last_text), ("request_e2e", request_end), ("e2e", end_to_end),
             )
         },
     }
@@ -288,13 +364,26 @@ def print_results(results, detailed):
         cols = " ".join(f"{format_number(value):>10}" for value in cells)
         print(f"{name:<30} {cols} {result['output_throughput']:>13.2f} {result['request_throughput']:>8.2f}")
         if detailed:
-            for metric, distribution in latency.items():
-                stats = "  ".join(f"{key.upper()}: {format_number(distribution[key])}"
-                                  for key in ("p50", "p90", "p95", "p99"))
-                print(f"  {metric:<10} {stats} ms (n={distribution['samples']})")
-            print(f"  Total throughput: {result['total_throughput']:.2f} tok/s")
+            print(f"  {result['requests']} completed requests, {result['input_tokens']} input tokens, "
+                  f"{result['output_tokens']} output tokens")
+            for metric, row in latency.items():
+                stats = "  ".join(f"{key.upper()}: {format_number(row[key])}"
+                                  for key in ("mean", "stddev", "min", "p50", "p90", "p95", "p99", "max"))
+                print(f"  {metric:<12} {stats} ms (n={row['samples']})")
+            print(f"  Input / total throughput: {result['input_throughput']:.2f} / "
+                  f"{result['total_throughput']:.2f} tok/s")
+            per_user = result["per_request_output_throughput"]["p50"]
+            print(f"  Per-request output throughput P50: {format_number(per_user)} tok/s")
+        if "gpu" in result:
+            gpu = result["gpu"]
+            print(f"  GPU memory peak / mean: {format_number(gpu['peak_memory_mib'])} / "
+                  f"{format_number(gpu['mean_memory_mib'])} MiB   "
+                  f"GPU utilization mean: {format_number(gpu['mean_utilization_pct'])}%   "
+                  f"Power mean: {format_number(gpu['mean_power_w'])} W (n={gpu['samples']})")
+        if "gpu_error" in result:
+            print(f"  GPU metrics: {result['gpu_error']}")
         if result["goodput"] is not None:
-            print(f"  SLO goodput: {result['goodput']:.2f} req/s")
+            print(f"  SLO goodput: {result['goodput']:.2f} req/s ({result['slo_attainment_pct']:.1f}% met SLO)")
 
 
 def compare_serving(args, request):
@@ -331,11 +420,13 @@ def compare_serving(args, request):
                     try:
                         for _ in range(args.warmup):
                             sample_batch(backend, base, served_model, tokens, limit, selected, args.timeout)
-                        samples = [
-                            sample_batch(backend, base, served_model, tokens, limit, selected, args.timeout)
-                            for _ in range(args.runs)
-                        ]
-                        results[name] = summarize(samples, input_tokens, targets)
+                        telemetry = {}
+                        with sample_gpu(args.gpu_metrics_device, telemetry):
+                            samples = [
+                                sample_batch(backend, base, served_model, tokens, limit, selected, args.timeout)
+                                for _ in range(args.runs)
+                            ]
+                        results[name] = {**summarize(samples, input_tokens, targets), **telemetry}
                         if selected is not None:
                             results[name]["selections"] = selected
                     except (OSError, RuntimeError, ValueError, KeyError) as error:
@@ -351,7 +442,7 @@ def compare_serving(args, request):
         args.json_out.write_text(json.dumps({
             "model": engine.model_id, "input_lengths": list(map(len, tokens)),
             "output_limit": limit, "warmup": args.warmup, "runs": args.runs,
-            "results": results, "failures": failures,
+            "slo_ms": targets, "results": results, "failures": failures,
         }, indent=2) + "\n", encoding="utf-8")
     if failures:
         raise RuntimeError("\n".join(f"{name}: {message}" for name, message in failures.items()))

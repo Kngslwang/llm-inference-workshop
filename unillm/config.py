@@ -15,8 +15,9 @@ LAYER_CHOICES = {
     "input_layout": ("dense", "packed"),
     "embedding": ("dense", "vocab_parallel"),
     "qkv_projection": ("separate", "packed", "tensor_parallel"),
-    "rope": ("standard", "cached"),
+    "rope": ("standard", "cached", "cached-fused"),
     "output_projection": ("dense", "row_parallel"),
+    "rms_norm": ("eager", "compiled"),
     "residual_norm": ("separate", "fused"),
     "mlp": ("separate", "packed", "tensor_parallel"),
     "lm_head": ("dense", "vocab_parallel"),
@@ -60,6 +61,7 @@ class EngineConfig:
     page_size: int = 16
     max_cache_pages: int = 512
     prefix_cache_entries: int = 16
+    rms_norm: str = "eager"
 
     def __post_init__(self):
         for name, choices in LAYER_CHOICES.items():

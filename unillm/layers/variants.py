@@ -8,6 +8,7 @@ from .parallel import (
     GatheredInputLinear, ParallelLMHead, QKVParallelLinear, RowParallelLinear,
     TensorParallel, VocabParallelEmbedding,
 )
+from .transformer import RMSNorm
 
 
 def _silu_and_mul(packed):
@@ -57,10 +58,14 @@ def configure_layers(model, options):
         model.lm_head = ParallelLMHead(model.lm_head, parallel)
     if shard_embedding and shard_head and model.config.tie_word_embeddings:
         model.lm_head.weight = body.embed_tokens.weight
-    body.rotary_emb.use_cache = options.rope == "cached"
+    body.rotary_emb.use_cache = options.rope != "standard"
     body.fuse_residual_norm = options.residual_norm == "fused"
+    for module in body.modules():
+        if isinstance(module, RMSNorm):
+            module.use_compiled = options.rms_norm == "compiled"
     for layer in body.layers:
         attention = layer.self_attn
+        attention.fuse_rotary = options.rope == "cached-fused"
         if shard_qkv:
             attention.qkv_proj = QKVParallelLinear(
                 attention.qkv_proj, parallel, attention.head_dim

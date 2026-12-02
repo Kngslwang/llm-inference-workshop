@@ -39,7 +39,8 @@ example.py
 | `input_layout` | `dense` | `packed` token IDs with per-request boundaries |
 | `embedding` | `dense` (`nn.Embedding`) | `vocab_parallel` |
 | `qkv_projection` | `separate` | `packed`, `tensor_parallel` |
-| `rope` | `standard` | `cached` sine and cosine tables |
+| `rope` | `standard` | `cached` sine and cosine tables, `cached-fused` compiled Q/K rotation |
+| `rms_norm` | `eager` | `compiled` RMSNorm for Q/K, decoder, and final norm |
 | `output_projection` | `dense` (`nn.Linear`) | `row_parallel` |
 | `residual_norm` | `separate` | `fused` add and RMSNorm on CUDA |
 | `mlp` | `separate` gate and up | `packed`, `tensor_parallel` SwiGLU |
@@ -60,7 +61,7 @@ for Qwen3-0.6B latency and throughput with one selection changed at a time.
 | `scheduler` | `static`, `continuous`, `cache-aware` |
 | `kv_cache` | `contiguous`, `paged` |
 | `prefix` | `none`, `apc` (hash-indexed), `radix` (compressed token tree) |
-| `attention` | `standard`, `flash` (CUDA PyTorch FlashAttention), `paged` (blockwise PyTorch reference) |
+| `attention` | `standard`, `flash` (PyTorch FlashAttention), `flash-graph` (batched FlashAttention with CUDA graph replay), `paged` (blockwise PyTorch reference) |
 | `weight_quantization` | `none`, `int8` per output row |
 | `kv_cache_quantization` | `none`, `int8` per token and KV head |
 | `parallelism` | `single-gpu`, `tensor`, `pipeline`, `expert`, `context` |
@@ -189,18 +190,115 @@ copies. It executes stages sequentially without microbatch overlap.
 The playground and CLI both use the engine runner. `bench.py` and
 `tune.py` measure model layer choices with the baseline engine settings.
 
-## Compare UniLLM, vLLM, and SGLang
+### Batched CUDA graph decoding
 
-`bench.py --compare-serving` compares the UniLLM XML selection and any extra
-named selections against vLLM and SGLang with their default serving settings.
-To compare on the same GPU, install the reference servers in separate Python
-environments and launch them one at a time:
+Use `configs/qwen3-graph.xml` to select packed inputs, packed QKV, cached RoPE,
+and `flash-graph`. The same backend is available under **Attention backend**
+in the playground when FlashAttention 2 is available. It uses a single CUDA
+device with an FP16 or BF16 dense decoder, contiguous KV, and prefix reuse and
+quantization disabled.
+
+Install a FlashAttention 2 wheel that matches your Python, PyTorch, and
+CUDA build. The CUDA 12 wheel for PyTorch 2.6, Python 3.9, and the old C++
+ABI was verified with version 2.7.4.post1. The CUDA 12 wheel for PyTorch
+2.8, Python 3.12, and the new C++ ABI was verified with version 2.8.3.
+[FlashAttention 2.7.4.post1 wheels](https://github.com/Dao-AILab/flash-attention/releases/tag/v2.7.4.post1),
+[FlashAttention 2.8.3 wheels](https://github.com/Dao-AILab/flash-attention/releases/tag/v2.8.3)
+
+For the project's Python 3.9 and PyTorch 2.6 CUDA environment, install the
+verified wheel with:
+
+```bash
+python -m pip install \
+  'https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1%2Bcu12torch2.6cxx11abiFALSE-cp39-cp39-linux_x86_64.whl'
+```
+
+```bash
+python -m unillm.web --config configs/qwen3-graph.xml
+python -m unillm.cli --config configs/qwen3-graph.xml --prompt "The capital of France is" --out -
+```
+
+Prefill writes K/V to a persistent batch arena. Decode appends K/V in place
+and attends to the active requests in one call per layer. The engine captures
+a graph on the first decode for each batch size and recaptures when the arena
+grows. Subsequent steps reuse the graph across requests. The graph and its
+eager batched kernel produced identical logits in the parity check.
+The PyTorch `flash` path can differ on close BF16 logits because it uses a
+different attention kernel.
+
+On one RTX 6000 Ada with PyTorch 2.6, the same Qwen3-0.6B workload used two
+prompts, 32 output tokens per prompt, and 100 timed batches per mode.
+
+| UniLLM attention | TTFT P50 | TPOT P50 | Batch latency P99 | Output tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| PyTorch FlashAttention | 13.28 ms | 12.97 ms | 425.33 ms | 153.28 |
+| Batched FlashAttention + CUDA graphs | 14.75 ms | 4.53 ms | 158.44 ms | 408.16 |
+
+#### Layer ablation with CUDA graphs
+
+The graph backend also benefits from reducing the number of kernels inside
+the captured forward pass. The four switches below can be changed independently
+in the playground and in XML. Compiled RMSNorm combines the reduction and
+pointwise work. Cached and compiled RoPE combines the rotation operations
+for Q and K. Fused residual normalization and packed SwiGLU reuse the
+existing layer choices.
+
+The ablation used the same two Qwen3-0.6B prompts and PyTorch 2.6, with
+five warmup batches and 24 timed batches per case. Each single change was
+measured against the original CUDA graph preset.
+
+| Layer change | TPOT P50 | Output tok/s |
+| --- | ---: | ---: |
+| Original CUDA graph preset | 4.53 ms | 408.47 |
+| `rms_norm=compiled` | 3.53 ms | 502.54 |
+| `rope=cached-fused` | 4.14 ms | 437.95 |
+| `residual_norm=fused` | 3.99 ms | 452.70 |
+| `mlp=packed` | 4.46 ms | 408.37 |
+| All four | 3.02 ms | 574.89 |
+
+Start the combined configuration with the optimized preset. The first
+run for a new shape includes compilation and graph capture.
+
+```bash
+python -m unillm.web --config configs/qwen3-graph-optimized.xml
+```
+
+With the same PyTorch 2.8 and FlashAttention 2.8.3 installation, the optimized
+preset and Nano-vLLM ran sequentially on one RTX 6000 Ada for 100 timed
+batches each. The batch contained two prompts and generated 32 tokens per
+prompt. Nano-vLLM used its native sampler at a near-greedy temperature.
+
+| Backend | TTFT P50 | TPOT P50 | Batch latency P99 | Output tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| UniLLM optimized CUDA graph preset | 15.88 ms | 2.18 ms | 85.27 ms | 761.97 |
+| Nano-vLLM defaults | 13.93 ms | 2.51 ms | 92.69 ms | 696.76 |
+
+## Compare UniLLM, vLLM, SGLang, and Nano-vLLM
+
+`bench.py --compare-serving` compares the UniLLM XML selection and extra named
+selections against reference engines with their default settings. The default
+backend list is UniLLM, vLLM, and SGLang. Add `nano-vllm` to include Nano-vLLM
+through a loopback streaming adapter that calls its native engine. Install the
+reference engines in separate environments to run them one at a time on the
+same GPU.
+
+The Nano-vLLM adapter was verified with Python 3.12, PyTorch 2.8.0 with
+CUDA 12.8, and FlashAttention 2.8.3. Install a FlashAttention build that
+matches your PyTorch, Python, and CUDA versions, then install the tested
+Nano-vLLM revision in that environment. [FlashAttention releases](https://github.com/Dao-AILab/flash-attention/releases/tag/v2.8.3)
+
+```bash
+/path/to/nano-env/bin/python -m pip install 'transformers==4.57.1' \
+  'git+https://github.com/GeeeekExplorer/nano-vllm.git@bb823b3e06983d71485a8e1f23715ebd87d98ef8'
+```
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python bench.py --compare-serving --launch-defaults \
   --config configs/qwen3.xml \
+  --backends unillm vllm sglang nano-vllm \
   --vllm-python /path/to/vllm-env/bin/python \
   --sglang-python /path/to/sglang-env/bin/python \
+  --nano-python /path/to/nano-env/bin/python \
   --prompt "The capital of France is" \
   --extra-prompt "A traveler comparing several capitals in Western Europe begins her itinerary in the capital of Spain, which is" \
   --selection 'separate:qkv_projection=separate' \
@@ -214,20 +312,38 @@ Omit `--launch-defaults` to use running servers. The defaults are UniLLM at
 `127.0.0.1:30000`. Override them with `--unillm-url`, `--vllm-url`, and
 `--sglang-url`, or use `--backends` to measure a subset. Start the UniLLM web
 server with the same XML file so its batch, chunk, and cache limits match.
+To use an already running Nano-vLLM adapter, start
+`python -m unillm.nano_server --model Qwen/Qwen3-0.6B` from the Nano-vLLM
+environment and pass `--nano-vllm-url http://127.0.0.1:8766`.
 Set `--served-model` if the reference servers expose a different API alias.
 See the [vLLM serving docs](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/)
 and [SGLang serving docs](https://docs.sglang.ai/basic_usage/openai_api_completions.html).
 
-Each server receives the same pretokenized prompts, greedily generates a
-fixed number of tokens with EOS ignored, and finishes one HTTP batch before
-the next batch starts. Warmup is excluded from the serving results.
+Each server receives the same pretokenized prompts, generates a fixed number
+of tokens with EOS ignored, and finishes one HTTP batch before the next batch
+starts. Nano-vLLM uses its native sampler at temperature `1e-5` because it
+requires a positive temperature. The other engines use greedy decoding.
+Nano-vLLM's HTTP timings include the adapter's detokenization and streaming.
+Warmup is excluded from the serving results.
 Repeated prompts can benefit from each server's configured prefix cache.
-The table reports client time to first text, estimated TPOT from streamed
-text, end-to-end batch latency, and token and request throughput. Detailed
-output adds P50/P90/P95/P99, inter-chunk gaps, and total token throughput.
-Optional SLO flags measure goodput. Use `--json-out results.json` to save the
-comparison. GPU allocation is outside this HTTP comparison because the
-providers do not share a memory metric.
+The table reports client time to first text, estimated TPOT, end-to-end
+batch latency, and output token and request throughput. Add `--detailed`
+for time to second and last text, request completion latency, inter-chunk
+gaps, input and total token throughput, and per-request output throughput.
+Latency distributions include mean, standard deviation, min, max, and
+P50/P90/P95/P99. Text deltas can combine or omit tokens, so inter-chunk
+gaps are a client-side ITL proxy. Request completion is timestamped per
+response. The batch timestamp also includes final stream metadata.
+
+Optional `--slo-ttft-ms`, `--slo-tpot-ms`, and `--slo-latency-ms` flag requests
+that meet all supplied goals. The benchmark reports qualifying requests
+per second and the percentage that qualified. The latency goal is measured
+per request. Use `--gpu-metrics-device 0` to sample device-wide NVIDIA
+memory use, GPU utilization, and power every 100 ms. The device index is the
+physical `nvidia-smi` index. The sampled memory includes reserved caches and
+other processes on that GPU. Use `--json-out results.json` to save all metrics.
+[NVIDIA AIPerf metrics](https://docs.nvidia.com/aiperf/reference/ai-perf-metrics-reference),
+[vLLM benchmarking](https://docs.vllm.ai/en/stable/benchmarking/cli/)
 
 ### Qwen3-0.6B serving comparison
 
@@ -236,16 +352,147 @@ per prompt, 3 warmup batches, and 12 timed batches per case.
 
 | Backend or selection | TTFT P50 | TPOT P50 | Batch latency P99 | Output throughput |
 | --- | ---: | ---: | ---: | ---: |
-| UniLLM XML default | 19.78 ms | 19.16 ms | 619.76 ms | 103.96 tok/s |
-| UniLLM separate QKV | 20.04 ms | 19.39 ms | 629.30 ms | 102.63 tok/s |
-| UniLLM FlashAttention | 14.57 ms | 13.80 ms | 445.92 ms | 144.18 tok/s |
-| UniLLM paged attention with radix reuse | 30.38 ms | 34.49 ms | 1,118.45 ms | 58.07 tok/s |
-| vLLM 0.10.2 defaults | 4.81 ms | 2.71 ms | 91.54 ms | 705.10 tok/s |
-| SGLang 0.5.5 defaults | 10.99 ms | 2.17 ms | 79.61 ms | 816.20 tok/s |
+| UniLLM XML default | 19.94 ms | 19.25 ms | 623.30 ms | 103.36 tok/s |
+| UniLLM separate QKV | 20.37 ms | 19.48 ms | 636.76 ms | 102.06 tok/s |
+| UniLLM FlashAttention | 14.57 ms | 13.99 ms | 456.97 ms | 142.22 tok/s |
+| UniLLM paged attention with radix reuse | 30.42 ms | 34.36 ms | 1,104.93 ms | 58.27 tok/s |
+| vLLM 0.10.2 defaults | 4.87 ms | 2.72 ms | 91.86 ms | 702.69 tok/s |
+| SGLang 0.5.5 defaults | 10.62 ms | 2.17 ms | 87.57 ms | 811.35 tok/s |
+| Nano-vLLM 0.2.0 defaults (`bb823b3`) | 14.36 ms | 2.51 ms | 92.93 ms | 694.19 tok/s |
 
 SGLang used the same local checkpoint and the matching FlashInfer CUDA 12.8
 JIT-cache wheel. Interpret batch P99 as exploratory at this sample size.
 This workload measures warm, sequential HTTP batches.
+
+### UniLLM decode profile
+
+The profile used 12 warmed, synchronized calls to `InferenceEngine.step()`
+with the same two prompts, followed by four decode steps in PyTorch
+Profiler. Each step produced one token per prompt.
+
+| UniLLM attention | Median step wall time | `cudaLaunchKernel` calls per step | Sum of CUDA activity durations per step |
+| --- | ---: | ---: | ---: |
+| Standard | 18.39 ms | 2,487 | 5.73 ms |
+| FlashAttention | 16.36 ms | 1,542 | 4.54 ms |
+
+The wall times exclude HTTP, tokenization, and streaming. CUDA activity
+durations come from the separate profiler run and can overlap. The gap,
+together with the high launch count, points to substantial eager execution
+overhead. Standard attention also expands the grouped-query K and V heads
+and executes separate score, mask, softmax, and value operations. Both
+paths call `aten::cat` 198 times per step. That includes 112 K/V cache
+concatenations across 28 layers and two requests, repeatedly copying the
+stored history. Both paths dispatch attention once per request per layer.
+
+Nano-vLLM batches attention over the active requests, writes new K/V into a
+preallocated paged cache, compiles pointwise operations, and replays CUDA
+graphs for decode. With the same Nano-vLLM engine, toggling graph replay
+changed median decode step time from **12.05 ms** in eager mode to **2.44 ms**
+with graphs (104 steps per mode, excluding the first batch in each mode).
+The UniLLM paged reference path iterates through blocks with PyTorch
+operations, which adds overhead on this short workload.
+[Nano-vLLM model runner](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py),
+[Nano-vLLM attention](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/layers/attention.py)
+
+### Nano-vLLM module ablation
+
+Run both directions in the same Nano-vLLM environment with the pinned revision
+above. Set `QWEN3_CHECKPOINT` to a local Qwen3-0.6B snapshot containing weights
+and tokenizer files.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 /path/to/nano-env/bin/python bench_nano_modules.py \
+  --model "$QWEN3_CHECKPOINT" --warmup 15 --runs 60
+CUDA_VISIBLE_DEVICES=0 /path/to/nano-env/bin/python bench_nano_modules.py \
+  --model "$QWEN3_CHECKPOINT" --warmup 15 --runs 60 --on-unillm
+```
+
+The first command starts with the upstream model and substitutes one reference
+module at a time. The second runs the original Nano-vLLM RMSNorm, RoPE, and
+SwiGLU code inside UniLLM with layout adapters and the existing checkpoint
+weights. Experiments apply only to the benchmark process. Each variant reports
+the median synchronized model step, a nearby control, top-1 agreement, and
+mean absolute logit difference. The Nano-vLLM control is its eager model
+with compiled layers. The UniLLM control is dense input with FlashAttention.
+
+The RTX 6000 Ada experiment used BF16, two fixed decode tokens, and context
+lengths of 6 and 20. Prefill, scheduling, token sampling, and streaming are
+outside the timing. The cache comparisons cover one page per request.
+[Upstream Qwen3 modules](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/models/qwen3.py)
+
+| Change inside Nano-vLLM | Median step | Δ versus nearby eager control |
+| --- | ---: | ---: |
+| CUDA graph replay | 2.26 ms | −9.36 ms |
+| Original eager model | 11.64 ms | — |
+| Dense token embedding | 11.64 ms | −0.04 ms |
+| Separate Q, K, V projections | 11.92 ms | +0.29 ms |
+| Eager Q/K RMSNorm | 13.17 ms | +1.53 ms |
+| UniLLM on-demand RoPE | 13.34 ms | +1.75 ms |
+| Dense output and MLP down projections | 11.46 ms | −0.05 ms |
+| Separate residual add and compiled RMSNorm | 11.74 ms | +0.18 ms |
+| Separate residual add and eager RMSNorm | 13.33 ms | +1.81 ms |
+| Separate gate/up and eager SwiGLU | 11.57 ms | +0.01 ms |
+| Dense LM head | 11.53 ms | +0.01 ms |
+| Per-request paged FlashAttention | 12.77 ms | +1.20 ms |
+| Per-request SDPA over paged views | 15.11 ms | +3.54 ms |
+| Per-request SDPA with dense in-place KV | 14.17 ms | +2.69 ms |
+| Per-request SDPA with append-only KV | 14.04 ms | +2.47 ms |
+| Per-request standard attention with append-only KV | 21.59 ms | +9.99 ms |
+| Reference layers and standard attention together | 22.83 ms | +11.26 ms |
+
+CUDA graph replay accounts for the largest measured change. The standard
+attention path adds about 7.5 ms over per-request SDPA with the same
+append-only cache. Serializing the upstream paged kernel adds 1.20 ms.
+Both dense cache-write strategies are within 0.2 ms of each other here.
+
+| Change inside UniLLM | Median step | Δ versus nearby FlashAttention control |
+| --- | ---: | ---: |
+| Standard attention | 17.64 ms | +4.99 ms |
+| Dense inputs with FlashAttention | 12.59 ms | — |
+| Packed inputs with FlashAttention | 11.86 ms | −0.77 ms |
+| Original Nano-vLLM Q/K RMSNorm | 13.35 ms | +0.65 ms |
+| Original Nano-vLLM fused residual RMSNorm | 12.92 ms | +0.19 ms |
+| Original Nano-vLLM cached and compiled RoPE | 13.28 ms | +0.54 ms |
+| Original Nano-vLLM packed SwiGLU | 13.94 ms | +1.22 ms |
+| All four original layer transplants together | 11.91 ms | −0.82 ms |
+
+The four transplanted layer variants improved UniLLM by about 6% together.
+Their individual effects depend on the surrounding layout and dispatch
+path, so the deltas are measured independently. All rows agreed on both
+next-token argmax values against their corresponding baseline. The largest
+mean absolute logit difference was 0.0524. Longer contexts and multi-GPU
+collectives fall outside this experiment.
+
+### Decode trace for the fastest UniLLM selection
+
+The serving sweep selected packed inputs, packed QKV, cached RoPE, and
+FlashAttention. On the same RTX 6000 Ada with the same two Qwen3-0.6B prompts,
+the full engine step gave these results. The time column is the median of
+72 warmed, synchronized decode steps. Launch counts come from five
+separately profiled steps. Direct launches sum the
+`cudaLaunchKernel` and `cuLaunchKernel` host API calls.
+
+| Engine | Median decode step | Direct launches per step | Graph launches per step |
+| --- | ---: | ---: | ---: |
+| UniLLM selected | 12.12 ms | 1,698 | 0 |
+| Nano-vLLM, eager dispatch | 13.48 ms | 401 | 0 |
+| Nano-vLLM, graph replay | 2.51 ms | 10 | 1 |
+
+UniLLM packs tokens for projections but splits Q/K/V by request at every
+layer. For two requests and 28 layers, this means 56 FlashAttention calls
+and 112 K/V history concatenations per step. Nano-vLLM writes both requests'
+new K/V into preallocated cache slots and runs one batched paged attention
+call per layer. The runner updates fixed-size token, position, slot, and
+block-table buffers and replays a captured forward pass. The LM head and
+sampling run after replay. One graph launch submits many CUDA kernels.
+[Nano-vLLM model runner](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py#L195),
+[Nano-vLLM attention](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/layers/attention.py)
+
+In a separate host-side timing pass, Nano-vLLM's `prepare_decode` took
+about 0.06 ms in either mode. Time spent on the host inside `run_model`
+dropped from 11.23 ms in eager mode to 0.08 ms with graph replay.
+Graph submission is asynchronous. The full step includes waiting for
+in-flight GPU work when sampled token IDs are copied back to the host.
 
 ## Inference playground
 

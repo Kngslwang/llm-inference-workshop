@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<uni-llm>
+    <model_id>Qwen/Qwen3-0.6B</model_id>
+    <device>cuda</device>
+    <input_layout>packed</input_layout>
+    <qkv_projection>packed</qkv_projection>
+    <rope>cached-fused</rope>
+    <rms_norm>compiled</rms_norm>
+    <residual_norm>fused</residual_norm>
+    <mlp>packed</mlp>
+    <attention>flash-graph</attention>
+    <max_new_tokens>64</max_new_tokens>
+</uni-llm>

@@ -12,4 +12,5 @@ class QKVProjection(str, Enum):
 class AttentionBackend(str, Enum):
     STANDARD = "standard"
     FLASH = "flash"
+    FLASH_GRAPH = "flash-graph"
     PAGED = "paged"

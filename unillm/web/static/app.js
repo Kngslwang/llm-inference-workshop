@@ -5,7 +5,7 @@ const engineFields = {
   scheduler: ["Scheduler", {static: "Static batching", continuous: "Continuous batching", "cache-aware": "Cache-aware batching"}],
   kv_cache: ["KV allocation", {contiguous: "Contiguous", paged: "Paged"}],
   prefix: ["Prefix reuse", {none: "No reuse", apc: "Hash-based APC", radix: "Radix tree"}],
-  attention: ["Attention backend", {standard: "Standard", flash: "CUDA FlashAttention", paged: "Blockwise paged"}],
+  attention: ["Attention backend", {standard: "Standard", flash: "CUDA FlashAttention", "flash-graph": "FlashAttention + CUDA graphs", paged: "Blockwise paged"}],
   weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights"}],
   kv_cache_quantization: ["KV compression", {none: "Original precision", int8: "INT8 KV cache"}],
   parallelism: ["Parallelism", {"single-gpu": "Single device", tensor: "Tensor parallel", pipeline: "Pipeline placement", expert: "Expert parallel", context: "Context parallel"}],
@@ -15,8 +15,9 @@ const fields = {
   input_layout: ["Input layout", {dense: "Dense tokens", packed: "Packed tokens"}],
   embedding: ["Token embedding", {dense: "Dense embedding", vocab_parallel: "Vocabulary parallel"}],
   qkv_projection: ["QKV projection", {separate: "Separate Q, K, V", packed: "Packed QKV", tensor_parallel: "Tensor parallel"}],
-  rope: ["RoPE", {standard: "Compute on demand", cached: "Cached sin/cos"}],
+  rope: ["RoPE", {standard: "Compute on demand", cached: "Cached sin/cos", "cached-fused": "Cached + compiled rotation"}],
   output_projection: ["Output projection", {dense: "Dense linear", row_parallel: "Row parallel"}],
+  rms_norm: ["RMSNorm", {eager: "Eager", compiled: "Compiled"}],
   residual_norm: ["Residual norm", {separate: "Separate add + norm", fused: "Fused add + norm"}],
   mlp: ["SwiGLU MLP", {separate: "Separate gate + up", packed: "Packed gate + up", tensor_parallel: "Tensor parallel"}],
   lm_head: ["LM head", {dense: "Dense logits", vocab_parallel: "Vocabulary parallel"}],
@@ -170,6 +171,7 @@ function reset() {
 
 function unsupported(key, value) {
   if (key === "attention" && value === "flash" && server.cuda_devices === 0) return "CUDA only";
+  if (key === "attention" && value === "flash-graph" && !server.flash_graph_available) return "Single CUDA device with FlashAttention 2";
   if (key === "parallelism" && value === "expert" && server.expert_compatible === false) return "MoE checkpoint";
   if (key === "parallelism" && value === "pipeline" && (server.ranks !== 1 || server.cuda_devices < 2)) {
     return "1 process, 2+ GPUs";
@@ -199,6 +201,17 @@ function syncTensor() {
 
 function settingsChanged(event) {
   const key = event.target.id;
+  const graphSettings = {
+    kv_cache: "contiguous", prefix: "none", weight_quantization: "none",
+    kv_cache_quantization: "none", parallelism: "single-gpu",
+  };
+  if (selects.attention.value === "flash-graph") {
+    if (key === "attention") {
+      for (const [field, value] of Object.entries(graphSettings)) selects[field].value = value;
+    } else if (key in graphSettings && selects[key].value !== graphSettings[key]) {
+      selects.attention.value = "flash";
+    }
+  }
   if (key === "attention" && selects.attention.value === "paged") selects.kv_cache.value = "paged";
   if (key === "kv_cache" && selects.kv_cache.value === "contiguous" && selects.attention.value === "paged") {
     selects.attention.value = "standard";

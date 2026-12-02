@@ -12,6 +12,7 @@ from .attention.flash import flash_attention
 from .attention.online import paged_attention
 from .attention.standard import standard_attention
 from .compression.kv import QuantizedKVCache
+from .decoding.cuda_graph import GraphDecoder, load_flash_kv
 from .decoding.greedy import generation_device, load_model, validate_token_budget
 from .kv_cache import KVCacheAllocation
 from .kv_cache.contiguous import ContiguousKVCache
@@ -77,9 +78,13 @@ class InferenceEngine:
         self.backends = {
             AttentionBackend.STANDARD: standard_attention,
             AttentionBackend.FLASH: flash_attention,
+            AttentionBackend.FLASH_GRAPH: flash_attention,
             AttentionBackend.PAGED: paged_attention,
         }
         self.attention = self.backends[options.attention]
+        self.graph_decoder = None
+        if options.attention == AttentionBackend.FLASH_GRAPH:
+            self.graph_decoder = GraphDecoder(model, options.max_batch_size, self.device)
         if options.parallelism == ParallelismStrategy.CONTEXT:
             self.make_cache = ContextKVCache
             self.attention = context_attention
@@ -121,7 +126,7 @@ class InferenceEngine:
         PrefixStrategy(options.prefix)
         if quant.weight_quantization not in (None, "int8") or quant.kv_cache_quantization not in (None, "int8"):
             raise ValueError("compression supports none and int8 for weights and KV independently")
-        if attention is AttentionBackend.FLASH and device.type != "cuda":
+        if attention in (AttentionBackend.FLASH, AttentionBackend.FLASH_GRAPH) and device.type != "cuda":
             raise ValueError("FlashAttention requires a CUDA device")
         if attention is AttentionBackend.PAGED and options.kv_cache != KVCacheAllocation.PAGED:
             raise ValueError("paged attention requires paged KV allocation")
@@ -134,6 +139,16 @@ class InferenceEngine:
         ):
             raise ValueError("pipeline placement requires one process and at least two visible CUDA GPUs")
         shard = cls.sharded_layers(options)
+        if attention is AttentionBackend.FLASH_GRAPH:
+            if (
+                parallel is not ParallelismStrategy.SINGLE_GPU or world != 1 or shard
+                or options.kv_cache != KVCacheAllocation.CONTIGUOUS
+                or options.prefix != PrefixStrategy.NONE
+                or quant.weight_quantization or quant.kv_cache_quantization
+            ):
+                raise ValueError("flash-graph requires single-device unsharded layers, contiguous KV, "
+                                 "no prefix reuse, and uncompressed weights and KV")
+            load_flash_kv()
         if shard and parallel in (ParallelismStrategy.CONTEXT, ParallelismStrategy.PIPELINE, ParallelismStrategy.EXPERT):
             raise ValueError(f"{parallel.value} cannot be combined with tensor-sharded layer choices")
         if shard and world < 2:
@@ -203,7 +218,10 @@ class InferenceEngine:
     def _step(self):
         for request in self.scheduler.admit(self.prefix.hit_length):
             reused, cache = self.prefix.lookup(request.prompt)
-            request.cache = cache if cache is not None else self.make_cache()
+            if self.graph_decoder is not None:
+                request.cache = self.graph_decoder.reserve(request.reservation)
+            else:
+                request.cache = cache if cache is not None else self.make_cache()
             request.prefilled = request.reused = reused
             request.tokens = request.tokens.to(self.device)
         if not self.scheduler.active:
@@ -213,26 +231,22 @@ class InferenceEngine:
         decodes = [req for req in active if req.prefilled == len(req.prompt)]
         prefills = [req for req in active if req.prefilled < len(req.prompt)]
         budget = self.options.max_step_tokens - len(decodes)
-        tasks = [(req, req.tokens.new_tensor([req.output[-1]]), 0) for req in decodes]
+        tasks = [
+            (req, None if self.graph_decoder is not None else req.tokens.new_tensor([req.output[-1]]), 0)
+            for req in decodes
+        ]
         for index, req in enumerate(prefills):
             keep = len(prefills) - index - 1
             count = min(budget - keep, self.options.prefill_chunk_size, len(req.prompt) - req.prefilled)
             tasks.append((req, req.tokens[req.prefilled:req.prefilled + count], count))
             budget -= count
 
-        if len(tasks) == 1 and self.options.input_layout == "dense":
-            req, tokens, _ = tasks[0]
-            result = self.model(tokens[None], past_key_values=req.cache, use_cache=True,
-                                logits_to_keep=1, attention_kernel=self.attention)
+        if self.graph_decoder is not None and decodes:
+            chosen = self.graph_decoder.decode(decodes)
+            if prefills:
+                chosen = torch.cat((chosen, self._forward_tasks(tasks[len(decodes):])))
         else:
-            forward_batch = (self.model.forward_packed if self.options.input_layout == "packed"
-                             else self.model.forward_padded)
-            result = forward_batch(
-                tuple(tokens for _, tokens, _ in tasks),
-                past_key_values=tuple(req.cache for req, _, _ in tasks),
-                attention_kernel=self.attention,
-            )
-        chosen = result.logits[:, 0].argmax(-1)
+            chosen = self._forward_tasks(tasks)
         if self.distributed:
             dist.broadcast(chosen, src=0)
         events = []
@@ -250,6 +264,21 @@ class InferenceEngine:
             if finished:
                 self.cancel(req.id)
         return events
+
+    def _forward_tasks(self, tasks):
+        if len(tasks) == 1 and self.options.input_layout == "dense":
+            req, tokens, _ = tasks[0]
+            result = self.model(tokens[None], past_key_values=req.cache, use_cache=True,
+                                logits_to_keep=1, attention_kernel=self.attention)
+        else:
+            forward_batch = (self.model.forward_packed if self.options.input_layout == "packed"
+                             else self.model.forward_padded)
+            result = forward_batch(
+                tuple(tokens for _, tokens, _ in tasks),
+                past_key_values=tuple(req.cache for req, _, _ in tasks),
+                attention_kernel=self.attention,
+            )
+        return result.logits[:, 0].argmax(-1)
 
     def generate(self, prompts, max_new_tokens):
         """Return completions in input order. Reuse this engine for prefix-cache hits."""
@@ -275,6 +304,8 @@ class InferenceEngine:
         self.prefix.close()
         if self.pool is not None:
             self.pool.free.clear()
+        if self.graph_decoder is not None:
+            self.graph_decoder.close()
 
     def __enter__(self):
         return self
