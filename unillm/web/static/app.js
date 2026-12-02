@@ -6,6 +6,7 @@ const engineFields = {
   kv_cache: ["KV allocation", {contiguous: "Contiguous", paged: "Paged"}],
   prefix: ["Prefix reuse", {none: "No reuse", apc: "Hash-based APC", radix: "Radix tree"}],
   attention: ["Attention backend", {standard: "Standard", flash: "CUDA FlashAttention", "flash-graph": "FlashAttention + CUDA graphs", paged: "Blockwise paged"}],
+  graph_scope: ["CUDA graph scope", {decoder: "Decoder forward", greedy: "Decoder + LM head + greedy selection"}],
   weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights"}],
   kv_cache_quantization: ["KV compression", {none: "Original precision", int8: "INT8 KV cache"}],
   parallelism: ["Parallelism", {"single-gpu": "Single device", tensor: "Tensor parallel", pipeline: "Pipeline placement", expert: "Expert parallel", context: "Context parallel"}],
@@ -15,7 +16,7 @@ const fields = {
   input_layout: ["Input layout", {dense: "Dense tokens", packed: "Packed tokens"}],
   embedding: ["Token embedding", {dense: "Dense embedding", vocab_parallel: "Vocabulary parallel"}],
   qkv_projection: ["QKV projection", {separate: "Separate Q, K, V", packed: "Packed QKV", tensor_parallel: "Tensor parallel"}],
-  rope: ["RoPE", {standard: "Compute on demand", cached: "Cached sin/cos", "cached-fused": "Cached + compiled rotation"}],
+  rope: ["RoPE", {standard: "Compute on demand", cached: "Cached sin/cos", "cached-fused": "Cached + compiled rotation", "cached-qk-fused": "Cached + fused Q/K RMSNorm and RoPE"}],
   output_projection: ["Output projection", {dense: "Dense linear", row_parallel: "Row parallel"}],
   rms_norm: ["RMSNorm", {eager: "Eager", compiled: "Compiled"}],
   residual_norm: ["Residual norm", {separate: "Separate add + norm", fused: "Fused add + norm"}],
@@ -167,11 +168,13 @@ function reset() {
       ? configured : server.options[key][0];
   }
   syncTensor();
+  syncGraphScope();
 }
 
 function unsupported(key, value) {
   if (key === "attention" && value === "flash" && server.cuda_devices === 0) return "CUDA only";
   if (key === "attention" && value === "flash-graph" && !server.flash_graph_available) return "Single CUDA device with FlashAttention 2";
+  if (key === "rope" && value === "cached-qk-fused" && server.qk_norm_compatible === false) return "Requires Q/K RMSNorm";
   if (key === "parallelism" && value === "expert" && server.expert_compatible === false) return "MoE checkpoint";
   if (key === "parallelism" && value === "pipeline" && (server.ranks !== 1 || server.cuda_devices < 2)) {
     return "1 process, 2+ GPUs";
@@ -199,6 +202,12 @@ function syncTensor() {
   }
 }
 
+function syncGraphScope() {
+  const graphEnabled = selects.attention.value === "flash-graph";
+  selects.graph_scope.disabled = !graphEnabled;
+  if (!graphEnabled) selects.graph_scope.value = "decoder";
+}
+
 function settingsChanged(event) {
   const key = event.target.id;
   const graphSettings = {
@@ -222,6 +231,7 @@ function settingsChanged(event) {
     selects.kv_cache_quantization.value = "none";
   }
   syncTensor();
+  syncGraphScope();
 }
 
 function updatePromptControls() {

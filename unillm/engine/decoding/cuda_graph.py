@@ -2,6 +2,8 @@
 
 import torch
 
+from . import GraphScope
+
 
 def load_flash_kv():
     try:
@@ -47,7 +49,7 @@ class DecodeGraph:
         self.decoder = decoder
         self.metadata = torch.empty((3, batch), dtype=torch.int32, device=decoder.device)
         self.graph = None
-        self.hidden = None
+        self.output = None
 
     def attend(self, query, key, value, *, layer_idx, scale, **kwargs):
         keys, values = self.decoder.storage[:, layer_idx]
@@ -71,6 +73,12 @@ class DecodeGraph:
             attention_kernel=self.attend,
         ).last_hidden_state[0]
 
+    def select_tokens(self, hidden):
+        return self.decoder.model.compute_logits(hidden).argmax(-1)
+
+    def forward_greedy(self):
+        return self.select_tokens(self.forward())
+
     def run(self, requests):
         host = torch.tensor([
             [request.output[-1] for request in requests],
@@ -78,33 +86,36 @@ class DecodeGraph:
             [request.cache.row for request in requests],
         ], dtype=torch.int32, pin_memory=True)
         self.metadata.copy_(host, non_blocking=True)
+        capture_greedy = self.decoder.scope is GraphScope.GREEDY
         if self.graph is None:
             # Warm and capture at the same position. Both write the same
             # uncommitted slot, leaving the request's existing prefix intact.
             current = torch.cuda.current_stream(self.decoder.device)
             stream = self.decoder.capture_stream
             stream.wait_stream(current)
+            captured_forward = self.forward_greedy if capture_greedy else self.forward
             with torch.cuda.stream(stream):
-                self.forward()
-                self.forward()
+                captured_forward()
+                captured_forward()
             current.wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
-                self.hidden = self.forward()
+                self.output = captured_forward()
             self.graph = graph
         self.graph.replay()
-        return self.decoder.model.compute_logits(self.hidden).argmax(-1)
+        return self.output if capture_greedy else self.select_tokens(self.output)
 
 
 class GraphDecoder:
     """Own per-layer KV buffers and one graph per encountered batch size."""
 
-    def __init__(self, model, slots, device, *, context_limit=None):
+    def __init__(self, model, slots, device, *, context_limit=None, scope=GraphScope.DECODER):
         self.flash_kv = load_flash_kv()
         self.model = model
         self.device = device
         self.slots = slots
         self.context_limit = context_limit
+        self.scope = GraphScope(scope)
         self.free = list(reversed(range(slots)))
         self.graphs = {}
         self.storage = None

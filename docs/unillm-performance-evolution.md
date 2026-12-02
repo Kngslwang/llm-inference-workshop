@@ -21,7 +21,7 @@ spent most of its time producing tokens after the first one.
 | Switch to eager FlashAttention | 14.01 ms | 13.10 ms | 151.56 |
 | Pack inputs and cache RoPE | 13.38 ms | 12.37 ms | 161.05 |
 | Batch KV attention and replay CUDA graphs | 14.56 ms | 3.75 ms | 487.09 |
-| Compile RMSNorm and RoPE, fuse residual norm, and pack SwiGLU | 15.94 ms | 2.18 ms | 761.21 |
+| Compile RMSNorm and RoPE, fuse residual norm, and pack SwiGLU, with packed QKV | 15.94 ms | 2.18 ms | 761.21 |
 
 The sweep ran all six configurations in the current serving harness with
 PyTorch 2.8, BF16, two prompts of 5 and 19 tokens, and 32 generated tokens
@@ -81,7 +81,11 @@ that meant **56 separate attention calls per step**. [Packed QKV](../unillm/laye
 
 Packing QKV alone delivered no throughput gain in this sweep. The benefit
 from eliminating two projection launches was small beside the cost of
-eager attention and the rest of the decoder.
+eager attention and the rest of the decoder. A follow-up ablation changed
+only QKV on the fully optimized stack. Packed QKV reached **763.06 tok/s**
+with **2.18 ms TPOT P50**. Separate QKV reached **691.70 tok/s** with
+**2.44 ms TPOT P50**, and the repeat gave **690.90 tok/s**. The effect
+depends on the surrounding implementation. [Optimized-stack QKV ablation](../README.md#layer-ablation-with-cuda-graphs)
 
 ## 3. FlashAttention removed much of the eager attention work
 
@@ -122,8 +126,10 @@ step** and removes the recurring KV history concatenations.
 For each batch size, UniLLM warms the decoder and captures its forward
 pass. Later decode steps copy new metadata into the same buffers and call
 `graph.replay()`. The launch submits the captured sequence of GPU work
-without Python dispatching each operation again. The LM head and greedy
-selection run after replay. Prefill takes the regular forward path.
+without Python dispatching each operation again. In the default
+`decoder` scope, the LM head and greedy selection run after replay.
+The optional [`greedy` scope](kernel-graph-combinations.md) captures both.
+Prefill takes the regular forward path.
 Growing the arena invalidates the captured graphs because their buffers
 move. [Prefill/decode routing](../unillm/engine/runner.py#L250)
 · [Graph capture and replay](../unillm/engine/decoding/cuda_graph.py#L74)
@@ -172,6 +178,87 @@ include weights and runtime buffers. [Matched preset](../configs/qwen3-graph-mat
 · [Capacity settings](../unillm/serving_bench.py#L206)
 · [Matched benchmark results](../README.md#compare-with-matched-cache-capacity)
 
+## Ablation from the optimized preset
+
+✓ means enabled. Each layer row switches off one optimization from the
+current preset. Packed inputs and the cached RoPE tables are held fixed
+except in the naive-style baseline, which uses dense inputs and
+on-demand RoPE.
+The last column shows median engine decode time for a two-request batch
+on the RTX 6000 Ada with PyTorch 2.8. The timed steps use the same prompt
+and continuation token IDs and exclude HTTP and prefill.
+
+| Module switched off | Packed QKV | FlashAttention | Batched KV | CUDA graphs | Compiled RMSNorm | Compiled RoPE | Fused residual norm | Packed SwiGLU | Decode step ↓ |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| **Full optimized preset** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | **2.15 ms** |
+| Packed QKV | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | 2.40 ms |
+| Compiled RMSNorm | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | 2.69 ms |
+| Compiled RoPE | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | 2.54 ms |
+| Fused residual norm | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | 2.19 ms |
+| Packed SwiGLU | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | 2.23 ms |
+| CUDA graphs | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | 11.90 ms |
+| Batched KV and CUDA graphs | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | ✓ | 13.44 ms† |
+| FlashAttention, batched KV, and CUDA graphs | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | 19.51 ms† |
+| **All listed optimizations (naive-style baseline)** | — | — | — | — | — | — | — | — | **18.14 ms** |
+
+The CUDA graph path calls batched FlashAttention with preallocated KV.
+Turning off only replay retains that kernel and cache. Switching to
+per-request FlashAttention also switches off graph replay and batched KV.
+† The two marked rows are a separate paired run. That pair isolates switching
+from per-request FlashAttention to standard attention while both use eager
+execution and per-request KV.
+
+The naive-style baseline uses separate Q, K, and V projections, standard
+attention, and the append-only KV cache that supports autoregressive
+decoding. It uses the current two-request benchmark harness. The full
+optimized preset reduces median decode step time from **18.14 ms to
+2.15 ms**, about **8.5×**. The naive-style baseline resets several settings
+together. Use the marked pair to isolate FlashAttention.
+[Graph and attention path](../unillm/engine/decoding/cuda_graph.py#L52)
+
+## Does packed QKV depend on another optimization?
+
+A paired decode ablation held the checkpoint, prompts, and continuation
+token IDs fixed. Each row alternated packed and separate QKV over six
+warmed 32-token generations per option. The numbers are medians of the
+per-generation median decode step times, excluding the initial and final
+steps. This measures engine time on the RTX 6000 Ada with PyTorch 2.8.
+HTTP and streaming are outside this test.
+
+| Surrounding configuration | Packed | Separate | Time saved by packing |
+| --- | ---: | ---: | ---: |
+| Historical-style standard attention | 17.90 ms | 18.14 ms | 0.24 ms |
+| Eager per-request PyTorch FlashAttention with optimized layers | 15.20 ms | 15.59 ms | 0.39 ms |
+| Eager batched FlashAttention with optimized layers | 11.90 ms | 12.18 ms | 0.28 ms |
+| CUDA graph with original layers | 3.76 ms | 4.00 ms | 0.24 ms |
+| CUDA graph without compiled RMSNorm | 2.69 ms | 2.93 ms | 0.25 ms |
+| CUDA graph without compiled RoPE | 2.54 ms | 2.79 ms | 0.25 ms |
+| CUDA graph without fused residual normalization | 2.19 ms | 2.45 ms | 0.26 ms |
+| CUDA graph without packed SwiGLU | 2.23 ms | 2.49 ms | 0.25 ms |
+| Fully optimized CUDA graph | 2.15 ms | 2.40 ms | 0.25 ms |
+
+The batched eager and fully optimized graph rows use the same cache,
+attention kernel, and optimized layers. The absolute QKV saving changes
+by about **0.03 ms** between them. Its share of the separate-QKV step rises
+from **2.3% to 10.6%** after replay shrinks the rest of the step. Removing
+any one of the four layer optimizations leaves roughly the same absolute
+saving on the graph path. The original HTTP milestone sweep showed a small
+reversal on standard attention. The controlled decode test and a follow-up
+HTTP sweep both favored packing. The HTTP sweep held the other settings
+fixed and tested separate, packed, packed, separate in that order, with
+five warmup and 15 timed batches per case. Packed QKV gave 18.36 ms TPOT
+P50 in both runs. Separate QKV gave 18.59 and 18.52 ms. The difference
+is small enough that the standard-attention ranking should be treated
+as workload- and run-dependent. [QKV dispatch](../unillm/layers/transformer.py#L136)
+· [Batched decode and graph replay](../unillm/engine/decoding/cuda_graph.py#L74)
+
+The profiler counted **56 fewer GEMM/GEMV kernel events per step** with
+packed QKV in both the eager batched and graphed variants. That matches
+two fewer projections in each of the 28 decoder layers. Both graph
+variants submitted one graph replay per step. The reduced number of GPU
+kernel events is inside that replay. [Three projections or one](../unillm/layers/transformer.py#L137)
+· [Packed projection](../unillm/layers/projection.py#L11)
+
 ## Run the optimized path
 
 ```bash
@@ -184,3 +271,6 @@ run for a new shape can include compilation and graph capture. The
 playground exposes the individual layer switches. [Optimized XML](../configs/qwen3-graph-optimized.xml#L5)
 · [Layer configuration](../unillm/layers/variants.py#L61)
 · [FlashAttention setup](../README.md#batched-cuda-graph-decoding)
+
+The separate-QKV preset keeps the same settings for every other layer.
+[Separate-QKV XML](../configs/qwen3-graph-separate-qkv.xml#L6)

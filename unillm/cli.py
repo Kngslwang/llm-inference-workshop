@@ -1,14 +1,15 @@
 """Command-line interface for UniLLM request batches."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from xml.etree import ElementTree
 
-from .config import EngineConfig, LAYER_CHOICES
+from .config import ENGINE_CHOICES, EngineConfig, LAYER_CHOICES
 from .engine.attention import AttentionBackend, QKVProjection
 from .engine.compression import CompressionConfig
+from .engine.decoding import GraphScope
 from .engine.kv_cache import KVCacheAllocation
 from .engine.parallelism import ParallelismStrategy
 from .engine.prefix import PrefixStrategy
@@ -20,6 +21,7 @@ ENGINE_ENUMS = {
     "kv_cache": KVCacheAllocation,
     "prefix": PrefixStrategy,
     "attention": AttentionBackend,
+    "graph_scope": GraphScope,
     "parallelism": ParallelismStrategy,
 }
 ENGINE_LIMITS = {
@@ -89,12 +91,16 @@ def main(argv=None) -> int:
     parser.add_argument("--config", required=True, type=Path, help="Path to an XML config")
     parser.add_argument("--prompt", required=True, action="append", help="Text to complete; repeat to batch")
     parser.add_argument("--out", default="-", help="Output file, or '-' or empty for stdout")
+    parser.add_argument("--rope", choices=LAYER_CHOICES["rope"], help="Override the XML RoPE implementation")
+    parser.add_argument("--graph-scope", choices=ENGINE_CHOICES["graph_scope"], help="Override the XML CUDA graph scope")
     args = parser.parse_args(argv)
 
     if any(not prompt.strip() for prompt in args.prompt):
         parser.error("each --prompt must contain text")
     try:
         request = read_config(args.config)
+        engine = replace(request.engine, rope=args.rope or request.engine.rope,
+                         graph_scope=args.graph_scope or request.engine.graph_scope)
     except (OSError, ElementTree.ParseError, ValueError) as error:
         parser.error(f"{args.config}: {error}")
 
@@ -107,8 +113,8 @@ def main(argv=None) -> int:
         )
 
     try:
-        with inference_device(request.engine.device) as device:
-            with InferenceEngine.from_pretrained(request.engine, device=device) as runner:
+        with inference_device(engine.device) as device:
+            with InferenceEngine.from_pretrained(engine, device=device) as runner:
                 outputs = runner.generate(args.prompt, request.max_new_tokens)
             output = outputs[0] if len(outputs) == 1 else json.dumps(outputs, ensure_ascii=False)
             if is_primary():

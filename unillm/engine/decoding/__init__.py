@@ -9,3 +9,8 @@ class DecodingStrategy(str, Enum):
     MEDUSA = "medusa"
     DFLASH = "dflash"
     TREE_SPECULATION = "tree-speculation"
+
+
+class GraphScope(str, Enum):
+    DECODER = "decoder"
+    GREEDY = "greedy"

@@ -39,7 +39,7 @@ example.py
 | `input_layout` | `dense` | `packed` token IDs with per-request boundaries |
 | `embedding` | `dense` (`nn.Embedding`) | `vocab_parallel` |
 | `qkv_projection` | `separate` | `packed`, `tensor_parallel` |
-| `rope` | `standard` | `cached` sine and cosine tables, `cached-fused` compiled Q/K rotation |
+| `rope` | `standard` | `cached` sine and cosine tables, `cached-fused` compiled Q/K rotation, `cached-qk-fused` joint Q/K RMSNorm and rotation |
 | `rms_norm` | `eager` | `compiled` RMSNorm for Q/K, decoder, and final norm |
 | `output_projection` | `dense` (`nn.Linear`) | `row_parallel` |
 | `residual_norm` | `separate` | `fused` add and RMSNorm on CUDA |
@@ -62,6 +62,7 @@ for Qwen3-0.6B latency and throughput with one selection changed at a time.
 | `kv_cache` | `contiguous`, `paged` |
 | `prefix` | `none`, `apc` (hash-indexed), `radix` (compressed token tree) |
 | `attention` | `standard`, `flash` (PyTorch FlashAttention), `flash-graph` (batched FlashAttention with CUDA graph replay), `paged` (blockwise PyTorch reference) |
+| `graph_scope` | `decoder` captures the decoder forward, `greedy` also captures the LM head and token selection |
 | `weight_quantization` | `none`, `int8` per output row |
 | `kv_cache_quantization` | `none`, `int8` per token and KV head |
 | `parallelism` | `single-gpu`, `tensor`, `pipeline`, `expert`, `context` |
@@ -234,6 +235,9 @@ prompts, 32 output tokens per prompt, and 100 timed batches per mode.
 | PyTorch FlashAttention | 13.28 ms | 12.97 ms | 425.33 ms | 153.28 |
 | Batched FlashAttention + CUDA graphs | 14.75 ms | 4.53 ms | 158.44 ms | 408.16 |
 
+For the additional Q/K fusion and graph scope options, see the
+[kernel and graph combinations](docs/kernel-graph-combinations.md).
+
 #### Layer ablation with CUDA graphs
 
 The graph backend also benefits from reducing the number of kernels inside
@@ -256,21 +260,34 @@ measured against the original CUDA graph preset.
 | `mlp=packed` | 4.46 ms | 408.37 |
 | All four | 3.02 ms | 574.89 |
 
-Start the combined configuration with the optimized preset. The first
-run for a new shape includes compilation and graph capture.
+Start the combined configuration with the optimized preset. It uses packed
+QKV and inputs, compiled RMSNorm and RoPE, fused residual normalization,
+packed SwiGLU, and batched CUDA graph decode. The first run for a new shape
+includes compilation and graph capture.
 
 ```bash
 python -m unillm.web --config configs/qwen3-graph-optimized.xml
 ```
 
+Changing only QKV on the optimized stack gave the following results on
+one RTX 6000 Ada with PyTorch 2.8, using 100 timed two-prompt batches per
+case and 32 output tokens per prompt. Load `configs/qwen3-graph-separate-qkv.xml`
+to use separate projections with the rest of the optimized stack.
+
+| QKV projection | TTFT P50 | TPOT P50 | Batch latency P99 | Output tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Separate | 16.48 ms | 2.44 ms | 94.04 ms | 691.70 |
+| Packed | 15.83 ms | 2.18 ms | 85.63 ms | 763.06 |
+| Separate, repeated after packed | 16.47 ms | 2.44 ms | 94.08 ms | 690.90 |
+
 With the same PyTorch 2.8 and FlashAttention 2.8.3 installation, the optimized
-preset and Nano-vLLM ran sequentially on one RTX 6000 Ada for 100 timed
+preset with packed QKV and Nano-vLLM ran sequentially on one RTX 6000 Ada for 100 timed
 batches each. The batch contained two prompts and generated 32 tokens per
 prompt. Nano-vLLM used its native sampler at a near-greedy temperature.
 
 | Backend | TTFT P50 | TPOT P50 | Batch latency P99 | Output tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| UniLLM optimized CUDA graph preset | 15.88 ms | 2.18 ms | 85.27 ms | 761.97 |
+| UniLLM optimized CUDA graphs, packed QKV | 15.88 ms | 2.18 ms | 85.27 ms | 761.97 |
 | Nano-vLLM defaults | 13.93 ms | 2.51 ms | 92.69 ms | 696.76 |
 
 ## Compare UniLLM, vLLM, SGLang, and Nano-vLLM

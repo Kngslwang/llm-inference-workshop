@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from xml.etree.ElementTree import ParseError
 
 from ..cli import read_config
-from ..config import EngineConfig
+from ..config import ENGINE_CHOICES, EngineConfig, LAYER_CHOICES
 
 
 ASSETS = {
@@ -160,6 +160,8 @@ def main():
     parser.add_argument("--config", type=Path, help="XML file for the initial layer and engine selections")
     parser.add_argument("--model", help="Override the model ID or local checkpoint path")
     parser.add_argument("--device", help="Override the inference device")
+    parser.add_argument("--rope", choices=LAYER_CHOICES["rope"], help="Set the initial RoPE selection")
+    parser.add_argument("--graph-scope", choices=ENGINE_CHOICES["graph_scope"], help="Set the initial CUDA graph scope")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     try:
@@ -168,7 +170,8 @@ def main():
         request = read_config(args.config) if args.config else None
         engine = request.engine if request else EngineConfig()
         engine = replace(engine, model_id=args.model or engine.model_id,
-                         device=args.device or engine.device)
+                         device=args.device or engine.device, rope=args.rope or engine.rope,
+                         graph_scope=args.graph_scope or engine.graph_scope)
         from ..engine.parallelism.runtime import inference_device, is_primary
         from .inference import InferenceService
 

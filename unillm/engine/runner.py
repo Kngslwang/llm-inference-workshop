@@ -88,6 +88,7 @@ class InferenceEngine:
         if options.attention == AttentionBackend.FLASH_GRAPH:
             self.graph_decoder = GraphDecoder(
                 model, options.max_batch_size, self.device, context_limit=options.max_sequence_tokens,
+                scope=options.graph_scope,
             )
         if options.parallelism == ParallelismStrategy.CONTEXT:
             self.make_cache = ContextKVCache

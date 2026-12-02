@@ -91,6 +91,13 @@ def _compiled_rotary_pair(query, key, position_embeddings):
     return apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
 
 
+@torch.compile(dynamic=True)
+def _compiled_norm_rotary_pair(query, key, position_embeddings, q_weight, k_weight, q_eps, k_eps):
+    query = _rms_norm(query, q_weight, q_eps)
+    key = _rms_norm(key, k_weight, k_eps)
+    return apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
+
+
 class GatedMLP(nn.Module):
     def __init__(self, config, *, bias):
         super().__init__()
@@ -113,6 +120,7 @@ class GroupedQueryAttention(nn.Module):
         )
         self.scale = self.head_dim ** -0.5
         self.fuse_rotary = False
+        self.fuse_qk_norm = False
         query_width = config.num_attention_heads * self.head_dim
         kv_width = config.num_key_value_heads * self.head_dim
         self.qkv_projection = QKVProjection(qkv_projection)
@@ -138,13 +146,20 @@ class GroupedQueryAttention(nn.Module):
             query, key, value = self.qkv_proj(hidden)
         else:
             query, key, value = self.q_proj(hidden), self.k_proj(hidden), self.v_proj(hidden)
-        query = self.q_norm(self._split_heads(query))
-        key = self.k_norm(self._split_heads(key))
+        query = self._split_heads(query)
+        key = self._split_heads(key)
         value = self._split_heads(value)
-        if self.fuse_rotary and hidden.is_cuda:
-            query, key = _compiled_rotary_pair(query, key, position_embeddings)
+        if self.fuse_qk_norm and hidden.is_cuda:
+            query, key = _compiled_norm_rotary_pair(
+                query, key, position_embeddings, self.q_norm.weight, self.k_norm.weight,
+                self.q_norm.eps, self.k_norm.eps,
+            )
         else:
-            query, key = apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
+            query, key = self.q_norm(query), self.k_norm(key)
+            if self.fuse_rotary and hidden.is_cuda:
+                query, key = _compiled_rotary_pair(query, key, position_embeddings)
+            else:
+                query, key = apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
         attended = attention_kernel(
             query, key, value, layer_idx=self.layer_idx, scale=self.scale, **kernel_kwargs,
         )

@@ -113,6 +113,10 @@ class InferenceService:
             "ranks": self.ranks,
             "cuda_devices": self.cuda_devices,
             "flash_graph_available": self.flash_graph_available,
+            "qk_norm_compatible": (
+                self.config.model_type in ("qwen3", "qwen3_moe") if self.config is not None
+                else True if self.engine.model_id == QWEN3_0_6B else None
+            ),
             "expert_compatible": (self.config.model_type == "qwen3_moe" if self.config is not None else
                                   False if self.engine.model_id == QWEN3_0_6B else None),
             "max_new_tokens": MAX_NEW_TOKENS,

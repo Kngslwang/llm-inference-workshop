@@ -5,7 +5,7 @@ from typing import Optional
 
 from .engine.attention import AttentionBackend, QKVProjection
 from .engine.compression import CompressionConfig
-from .engine.decoding import DecodingStrategy
+from .engine.decoding import DecodingStrategy, GraphScope
 from .engine.kv_cache import KVCacheAllocation
 from .engine.parallelism import ParallelismStrategy
 from .engine.prefix import PrefixStrategy
@@ -16,7 +16,7 @@ LAYER_CHOICES = {
     "input_layout": ("dense", "packed"),
     "embedding": ("dense", "vocab_parallel"),
     "qkv_projection": ("separate", "packed", "tensor_parallel"),
-    "rope": ("standard", "cached", "cached-fused"),
+    "rope": ("standard", "cached", "cached-fused", "cached-qk-fused"),
     "output_projection": ("dense", "row_parallel"),
     "rms_norm": ("eager", "compiled"),
     "residual_norm": ("separate", "fused"),
@@ -29,6 +29,7 @@ ENGINE_CHOICES = {
     "kv_cache": tuple(value.value for value in KVCacheAllocation),
     "prefix": tuple(value.value for value in PrefixStrategy),
     "attention": tuple(value.value for value in AttentionBackend),
+    "graph_scope": tuple(value.value for value in GraphScope),
     "weight_quantization": ("none", "int8"),
     "kv_cache_quantization": ("none", "int8"),
     "parallelism": tuple(value.value for value in ParallelismStrategy),
@@ -64,11 +65,15 @@ class EngineConfig:
     prefix_cache_entries: int = 16
     rms_norm: str = "eager"
     max_sequence_tokens: Optional[int] = None
+    graph_scope: GraphScope = GraphScope.DECODER
 
     def __post_init__(self):
         for name, choices in LAYER_CHOICES.items():
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of: {', '.join(choices)}")
+        scope = GraphScope(self.graph_scope)
+        if scope is GraphScope.GREEDY and self.attention != AttentionBackend.FLASH_GRAPH:
+            raise ValueError("graph_scope=greedy requires attention=flash-graph")
         if min(self.max_batch_size, self.prefill_chunk_size, self.page_size, self.max_cache_pages) < 1:
             raise ValueError("batch, chunk, and cache limits must be positive")
         if self.max_step_tokens < self.max_batch_size:
@@ -82,7 +87,7 @@ class EngineConfig:
         """Protect legacy callers that only time or stream model layer choices."""
         defaults = EngineConfig()
         for field_name in (
-            "scheduler", "kv_cache", "prefix", "attention", "parallelism", "compression",
+            "scheduler", "kv_cache", "prefix", "attention", "graph_scope", "parallelism", "compression",
             "max_batch_size", "max_step_tokens", "prefill_chunk_size",
             "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
         ):

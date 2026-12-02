@@ -66,6 +66,9 @@ def configure_layers(model, options):
     for layer in body.layers:
         attention = layer.self_attn
         attention.fuse_rotary = options.rope == "cached-fused"
+        attention.fuse_qk_norm = options.rope == "cached-qk-fused"
+        if attention.fuse_qk_norm and not isinstance(attention.q_norm, RMSNorm):
+            raise ValueError("cached-qk-fused RoPE requires a model with Q/K RMSNorm")
         if shard_qkv:
             attention.qkv_proj = QKVParallelLinear(
                 attention.qkv_proj, parallel, attention.head_dim
