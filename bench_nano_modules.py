@@ -1,4 +1,9 @@
-"""Reciprocal decode ablation using the original Nano-vLLM modules and UniLLM references."""
+"""Reciprocal decode ablation using Nano-vLLM modules and UniLLM references.
+
+The Nano-side QKV shim follows Nano-vLLM's Qwen3Attention.forward. The
+upstream layers used in the reverse experiment are imported directly.
+See NOTICE.md for the pinned sources and MIT notice.
+"""
 
 import argparse
 from contextlib import ExitStack

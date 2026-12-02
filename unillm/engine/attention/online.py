@@ -7,6 +7,11 @@ from ..kv_cache.paged import PagedKVCache
 
 
 class OnlineSoftmax:
+    """Accumulate blockwise attention using an online softmax normalizer.
+
+    See Milakov and Gimelshein, https://arxiv.org/abs/1805.02867.
+    """
+
     def __init__(self, query, kv_heads, scale):
         self.shape = query.shape
         self.dtype = query.dtype

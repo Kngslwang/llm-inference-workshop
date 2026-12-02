@@ -1,5 +1,20 @@
 # UniLLM configuration
 
+## Requirements
+
+| Use case | Requirements |
+| --- | --- |
+| Inference CLI or playground | Python 3.9 or later. Install UniLLM, PyTorch, SafeTensors, Hugging Face Hub, and Transformers with `python -m pip install -r requirements.txt` from the repository root. |
+| CUDA inference | An NVIDIA GPU and driver compatible with the installed CUDA-enabled PyTorch build. |
+| FlashAttention CUDA graph preset | A FlashAttention 2 build matching Python, PyTorch, and CUDA. See [wheel setup](#batched-cuda-graph-decoding). |
+| Checkpoint with a SentencePiece tokenizer | Install the tokenizer extra with `python -m pip install -e '.[inference,sentencepiece]'`. It adds SentencePiece and protobuf for the Transformers tokenizer. |
+| GPU telemetry in the benchmark | `nvidia-smi` on the machine running the benchmark. |
+| Nano-vLLM, SGLang, or vLLM comparison | Separate installations for the reference engines. Use their respective Python executables when launching the [serving benchmark](benchmarks.md#compare-unillm-vllm-sglang-and-nano-vllm). |
+
+Inference needs a local checkpoint or network access to download its weights
+and tokenizer. [Dependency declarations](../pyproject.toml) ·
+[Transformers SentencePiece tokenizer](https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/llama/tokenization_llama.py)
+
 ## Selections
 
 ### Model layers

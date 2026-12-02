@@ -13,7 +13,11 @@ NEAR_GREEDY_TEMPERATURE = 1e-5
 
 
 def fixed_nano_cache(tokens):
-    """Set the startup budget so the pinned Nano-vLLM allocates exactly this many slots."""
+    """Set the startup budget so the pinned Nano-vLLM allocates exactly this many slots.
+
+    The budget calculation adapts ModelRunner.allocate_kv_cache from Nano-vLLM
+    (Xingkai Yu, MIT). See NOTICE.md for the pinned source and notice.
+    """
     import torch
     from nanovllm.engine.model_runner import ModelRunner
 

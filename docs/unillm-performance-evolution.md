@@ -107,7 +107,7 @@ while in-place KV becomes important for giving CUDA graph replay stable
 storage. The separate blockwise paged implementation loops over blocks
 with PyTorch operations and was slower on this workload. [Decode profile](benchmarks.md#unillm-decode-profile)
 · [Attention and KV ablation](benchmarks.md#nano-vllm-module-ablation)
-· [Blockwise paged attention](../unillm/engine/attention/online.py#L46)
+· [Blockwise paged attention](../unillm/engine/attention/online.py#L51)
 
 ## 4. Batched attention and CUDA graph replay changed the hot loop
 
@@ -119,9 +119,9 @@ in a single call per layer. The same call appends the new keys and values
 in place. Each row attends to its own history up to its current length.
 That reduces the two-request workload to **28 batched attention calls per
 step** and removes the recurring KV history concatenations.
-[Prefill writes](../unillm/engine/decoding/cuda_graph.py#L25)
-· [Batched KV attention](../unillm/engine/decoding/cuda_graph.py#L52)
-· [Arena sizing](../unillm/engine/decoding/cuda_graph.py#L121)
+[Prefill writes](../unillm/engine/decoding/cuda_graph.py#L29)
+· [Batched KV attention](../unillm/engine/decoding/cuda_graph.py#L56)
+· [Arena sizing](../unillm/engine/decoding/cuda_graph.py#L125)
 
 For each batch size, UniLLM warms the decoder and captures its forward
 pass. Later decode steps copy new metadata into the same buffers and call
@@ -132,8 +132,8 @@ The optional [`greedy` scope](kernel-graph-combinations.md) captures both.
 Prefill takes the regular forward path.
 Growing the arena invalidates the captured graphs because their buffers
 move. [Prefill/decode routing](../unillm/engine/runner.py#L250)
-· [Graph capture and replay](../unillm/engine/decoding/cuda_graph.py#L74)
-· [Arena growth](../unillm/engine/decoding/cuda_graph.py#L131)
+· [Graph capture and replay](../unillm/engine/decoding/cuda_graph.py#L78)
+· [Arena growth](../unillm/engine/decoding/cuda_graph.py#L135)
 
 The Nano-vLLM control confirmed the effect of replay on the same engine.
 Disabling it raised median engine decode time from **2.51 ms to 13.48 ms**.
@@ -160,8 +160,8 @@ the largest individual gain. Packed SwiGLU barely moved aggregate
 throughput on its own, and a later combined test showed a small benefit.
 These changes affect overlapping costs, so their isolated gains cannot be
 added together. [RMSNorm](../unillm/layers/transformer.py#L13)
-· [RoPE compilation](../unillm/layers/transformer.py#L89)
-· [Fused residual flow](../unillm/layers/transformer.py#L168)
+· [RoPE compilation](../unillm/layers/transformer.py#L91)
+· [Fused residual flow](../unillm/layers/transformer.py#L170)
 · [Packed SwiGLU](../unillm/layers/variants.py#L22)
 · [Layer ablation results](benchmarks.md#layer-ablation-with-cuda-graphs)
 
@@ -214,7 +214,7 @@ decoding. It uses the current two-request benchmark harness. The full
 optimized preset reduces median decode step time from **18.14 ms to
 2.15 ms**, about **8.5×**. The naive-style baseline resets several settings
 together. Use the marked pair to isolate FlashAttention.
-[Graph and attention path](../unillm/engine/decoding/cuda_graph.py#L52)
+[Graph and attention path](../unillm/engine/decoding/cuda_graph.py#L56)
 
 ## Does packed QKV depend on another optimization?
 
@@ -249,14 +249,14 @@ fixed and tested separate, packed, packed, separate in that order, with
 five warmup and 15 timed batches per case. Packed QKV gave 18.36 ms TPOT
 P50 in both runs. Separate QKV gave 18.59 and 18.52 ms. The difference
 is small enough that the standard-attention ranking should be treated
-as workload- and run-dependent. [QKV dispatch](../unillm/layers/transformer.py#L136)
-· [Batched decode and graph replay](../unillm/engine/decoding/cuda_graph.py#L74)
+as workload- and run-dependent. [QKV dispatch](../unillm/layers/transformer.py#L138)
+· [Batched decode and graph replay](../unillm/engine/decoding/cuda_graph.py#L78)
 
 The profiler counted **56 fewer GEMM/GEMV kernel events per step** with
 packed QKV in both the eager batched and graphed variants. That matches
 two fewer projections in each of the 28 decoder layers. Both graph
 variants submitted one graph replay per step. The reduced number of GPU
-kernel events is inside that replay. [Three projections or one](../unillm/layers/transformer.py#L137)
+kernel events is inside that replay. [Three projections or one](../unillm/layers/transformer.py#L139)
 · [Packed projection](../unillm/layers/projection.py#L11)
 
 ## Run the optimized path

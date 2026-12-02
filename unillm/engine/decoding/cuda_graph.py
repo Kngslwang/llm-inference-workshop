@@ -1,4 +1,8 @@
-"""Batched FlashAttention decode with persistent KV slots and CUDA graphs."""
+"""Batched FlashAttention decode with persistent KV slots and CUDA graphs.
+
+The graph-per-batch design follows the Nano-vLLM decode experiment and
+PyTorch's CUDA graph capture pattern. See docs/source-attribution.md.
+"""
 
 import torch
 

@@ -24,12 +24,12 @@ at a time, and measure how it affects latency, throughput, and memory.
 
 ### Install
 
-From the repository root, install the inference dependencies. The optimized
+From the repository root, install UniLLM and its inference dependencies. The optimized
 CUDA graph preset also requires a FlashAttention 2 build that matches your
 Python, PyTorch, and CUDA versions. [FlashAttention setup](docs/configuration.md#batched-cuda-graph-decoding)
 
 ```bash
-python -m pip install -e '.[inference]'
+python -m pip install -r requirements.txt
 ```
 
 ### Web playground
@@ -57,4 +57,6 @@ completion.
 [Kernel and graph combinations](docs/kernel-graph-combinations.md) ·
 [Benchmarks](docs/benchmarks.md) ·
 [Performance walkthrough](docs/unillm-performance-evolution.md) ·
-[Roadmap](docs/roadmap.md)
+[Source attribution](docs/source-attribution.md) ·
+[Roadmap](docs/roadmap.md) ·
+[MIT license](LICENSE) · [Third-party notices](NOTICE.md)
