@@ -25,7 +25,7 @@ def encode_chat_prompt(tokenizer, prompt, model_type):
         return tokenizer(prompt, return_tensors="pt").input_ids
     options = {"enable_thinking": False} if model_type in ("qwen3", "qwen3_moe") else {}
     # Transformers chat-template API. Nano-vLLM's example uses the same one-turn call.
-    # See docs/source-attribution.md for both references.
+    # https://huggingface.co/docs/transformers/v4.51.3/chat_templating
     text = tokenizer.apply_chat_template(
         [{"role": "user", "content": prompt}],
         tokenize=False, add_generation_prompt=True, **options,

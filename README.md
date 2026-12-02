@@ -24,9 +24,9 @@ at a time, and measure how it affects latency, throughput, and memory.
 
 ### Install
 
-From the repository root, install UniLLM and its inference dependencies. The optimized
-CUDA graph preset also requires a FlashAttention 2 build that matches your
-Python, PyTorch, and CUDA versions. [FlashAttention setup](docs/configuration.md#batched-cuda-graph-decoding)
+From the repository root, install UniLLM and its inference dependencies.
+The optimized CUDA graph preset also requires a FlashAttention 2 build
+that matches your Python, PyTorch, and CUDA versions. [FlashAttention releases](https://github.com/Dao-AILab/flash-attention/releases)
 
 ```bash
 python -m pip install -r requirements.txt
@@ -53,10 +53,6 @@ Use `configs/qwen3.xml` for the standard-attention preset. Repeat
 `--prompt` to submit a batch. Use a file path with `--out` to save the
 completion.
 
-[Configuration reference](docs/configuration.md) ·
-[Kernel and graph combinations](docs/kernel-graph-combinations.md) ·
-[Benchmarks](docs/benchmarks.md) ·
-[Performance walkthrough](docs/unillm-performance-evolution.md) ·
-[Source attribution](docs/source-attribution.md) ·
-[Roadmap](docs/roadmap.md) ·
+Use `python bench.py --help` for benchmark options.
+
 [MIT license](LICENSE) · [Third-party notices](NOTICE.md)

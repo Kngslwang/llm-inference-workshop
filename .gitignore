@@ -10,6 +10,9 @@ venv/
 .env.*
 !.env.example
 
+# Local documentation
+/docs/
+
 # Local model artifacts and benchmark output
 /checkpoints/
 /model_weights/

@@ -68,8 +68,8 @@ class RotaryEmbedding(nn.Module):
         pair_indices = torch.arange(0, self.head_dim, 2, device=hidden.device, dtype=torch.float32)
         frequencies = self.theta ** (-pair_indices / self.head_dim)
         if self.rope_type == "llama3":
-            # Llama 3.1 frequency interpolation. See the Transformers reference
-            # in docs/source-attribution.md.
+            # Llama 3.1 frequency interpolation in Transformers.
+            # https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/modeling_rope_utils.py#L385
             factor = self.scaling["factor"]
             low = self.scaling["low_freq_factor"]
             high = self.scaling["high_freq_factor"]
