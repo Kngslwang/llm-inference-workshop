@@ -1,6 +1,7 @@
 """User-selected model layers and engine policies."""
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 from .engine.attention import AttentionBackend, QKVProjection
 from .engine.compression import CompressionConfig
@@ -62,6 +63,7 @@ class EngineConfig:
     max_cache_pages: int = 512
     prefix_cache_entries: int = 16
     rms_norm: str = "eager"
+    max_sequence_tokens: Optional[int] = None
 
     def __post_init__(self):
         for name, choices in LAYER_CHOICES.items():
@@ -73,6 +75,8 @@ class EngineConfig:
             raise ValueError("max_step_tokens must be at least max_batch_size")
         if self.prefix_cache_entries < 0:
             raise ValueError("prefix_cache_entries cannot be negative")
+        if self.max_sequence_tokens is not None and self.max_sequence_tokens < 1:
+            raise ValueError("max_sequence_tokens must be positive")
 
     def require_layer_runtime(self):
         """Protect legacy callers that only time or stream model layer choices."""
@@ -80,7 +84,7 @@ class EngineConfig:
         for field_name in (
             "scheduler", "kv_cache", "prefix", "attention", "parallelism", "compression",
             "max_batch_size", "max_step_tokens", "prefill_chunk_size",
-            "page_size", "max_cache_pages", "prefix_cache_entries",
+            "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
         ):
             if getattr(self, field_name) != getattr(defaults, field_name):
                 raise ValueError(f"{field_name} requires the InferenceEngine runner or uni-llm CLI")

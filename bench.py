@@ -198,6 +198,8 @@ def main() -> None:
                          help="Additional UniLLM case, NAME:field=value[,field=value]")
     servers.add_argument("--launch-defaults", action="store_true",
                          help="Start servers one at a time on the visible GPU(s)")
+    servers.add_argument("--match-capacity", action="store_true",
+                         help="Launch all selected servers with the same context, batch and KV capacity")
     servers.add_argument("--vllm-python", help="Python interpreter for the managed vLLM server")
     servers.add_argument("--sglang-python", help="Python interpreter for the managed SGLang server")
     servers.add_argument("--nano-python", help="Python interpreter for the managed Nano-vLLM adapter")
@@ -227,7 +229,9 @@ def main() -> None:
             parser.error("--selection requires the UniLLM backend")
         if "nano-vllm" in args.backends and not (args.launch_defaults or args.nano_vllm_url):
             parser.error("nano-vllm requires --launch-defaults or --nano-vllm-url")
-        args.config = args.config or Path("configs/qwen3.xml")
+        if args.match_capacity and not args.launch_defaults:
+            parser.error("--match-capacity requires --launch-defaults")
+        args.config = args.config or Path("configs/qwen3-graph-matched.xml" if args.match_capacity else "configs/qwen3.xml")
         try:
             from unillm.serving_bench import compare_serving
 
@@ -237,7 +241,8 @@ def main() -> None:
         return
 
     if any((args.backends, args.selection, args.launch_defaults, args.vllm_python,
-            args.sglang_python, args.nano_python, args.nano_vllm_url, args.json_out, args.gpu_metrics_device)):
+            args.sglang_python, args.nano_python, args.nano_vllm_url, args.json_out,
+            args.gpu_metrics_device, args.match_capacity)):
         parser.error("serving options require --compare-serving")
     if args.config:
         if not args.prompt or any(not prompt.strip() for prompt in [args.prompt, *args.extra_prompt]):

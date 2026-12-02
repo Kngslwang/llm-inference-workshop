@@ -275,6 +275,10 @@ prompt. Nano-vLLM used its native sampler at a near-greedy temperature.
 
 ## Compare UniLLM, vLLM, SGLang, and Nano-vLLM
 
+The [performance walkthrough](docs/unillm-performance-evolution.md) traces
+the first working generation loop through the optimized CUDA graph path
+and links the code and measurements for each step.
+
 `bench.py --compare-serving` compares the UniLLM XML selection and extra named
 selections against reference engines with their default settings. The default
 backend list is UniLLM, vLLM, and SGLang. Add `nano-vllm` to include Nano-vLLM
@@ -344,6 +348,43 @@ physical `nvidia-smi` index. The sampled memory includes reserved caches and
 other processes on that GPU. Use `--json-out results.json` to save all metrics.
 [NVIDIA AIPerf metrics](https://docs.nvidia.com/aiperf/reference/ai-perf-metrics-reference),
 [vLLM benchmarking](https://docs.vllm.ai/en/stable/benchmarking/cli/)
+
+### Compare with matched cache capacity
+
+Use `--match-capacity` with `--launch-defaults` to compare equal serving
+limits. Its default preset uses one GPU, BF16, greedy decoding, 256 total
+tokens per request, four active request slots, and 1,024 usable KV token
+slots. The benchmark sends identical input token IDs and requests 32
+output tokens per prompt unless overridden. Prefix reuse is disabled in
+UniLLM, vLLM, and SGLang. Nano-vLLM cannot reuse a prefix on the accepted
+single-block prompts.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python bench.py --compare-serving --launch-defaults --match-capacity \
+  --backends unillm nano-vllm sglang vllm \
+  --nano-python /path/to/nano-env/bin/python \
+  --sglang-python /path/to/sglang-env/bin/python \
+  --vllm-python /path/to/vllm-env/bin/python \
+  --prompt "The capital of France is" \
+  --extra-prompt "A traveler comparing several capitals in Western Europe begins her itinerary in the capital of Spain, which is" \
+  --warmup 5 --runs 100 --gpu-metrics-device 0 --detailed --json-out matched.json
+```
+
+The matched mode uses the pinned reference engine versions documented in
+the serving comparison. It accounts for vLLM V1's reserved cache block and
+SGLang 0.5.5's reserved context positions. CUDA graphs, page formats, and
+runtime workspaces are engine-specific, so equal usable KV capacity can
+still produce different device-wide VRAM readings.
+
+Matched run on the RTX 6000 Ada with the 5- and 19-token prompts, 32 output
+tokens per prompt, five warmup batches, and 100 timed batches per backend.
+
+| Backend | TTFT P50 | TPOT P50 | Batch latency P99 | Output tok/s | Sampled peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| UniLLM optimized | 15.99 ms | 2.26 ms | 88.10 ms | 739.64 | 1,927 MiB |
+| Nano-vLLM | 14.19 ms | 2.35 ms | 88.59 ms | 733.67 | 1,939 MiB |
+| SGLang | 9.71 ms | 2.18 ms | 78.24 ms | 828.24 | 2,630 MiB |
+| vLLM | 7.10 ms | 2.76 ms | 95.61 ms | 681.50 | 2,003 MiB |
 
 ### Qwen3-0.6B serving comparison
 

@@ -61,6 +61,8 @@ class InferenceEngine:
         self.options = options
         self.device = torch.device(device)
         self.validate(options, self.device)
+        if options.max_sequence_tokens is not None and options.max_sequence_tokens > model.config.max_position_embeddings:
+            raise ValueError("max_sequence_tokens exceeds the checkpoint context length")
         self.distributed = self.requires_distributed(options)
         self.ids = count()
         paged = options.kv_cache == KVCacheAllocation.PAGED
@@ -84,7 +86,9 @@ class InferenceEngine:
         self.attention = self.backends[options.attention]
         self.graph_decoder = None
         if options.attention == AttentionBackend.FLASH_GRAPH:
-            self.graph_decoder = GraphDecoder(model, options.max_batch_size, self.device)
+            self.graph_decoder = GraphDecoder(
+                model, options.max_batch_size, self.device, context_limit=options.max_sequence_tokens,
+            )
         if options.parallelism == ParallelismStrategy.CONTEXT:
             self.make_cache = ContextKVCache
             self.attention = context_attention
@@ -185,6 +189,8 @@ class InferenceEngine:
             raise ValueError("submit_tokens expects one row of int64 token IDs")
         validate_token_budget(tokens, max_new_tokens, self.model.config)
         length = tokens.size(1) + max_new_tokens
+        if self.options.max_sequence_tokens is not None and length > self.options.max_sequence_tokens:
+            raise ValueError("prompt and requested completion exceed max_sequence_tokens")
         size = self.options.page_size
         capacity = (length + size - 1) // size if self.pool else length
         request = Request(next(self.ids), tuple(tokens[0].tolist()), tokens[0], max_new_tokens,

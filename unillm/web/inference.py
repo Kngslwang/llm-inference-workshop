@@ -122,7 +122,7 @@ class InferenceService:
             "batch_slots": self.engine.max_batch_size,
             "engine_limits": {name: getattr(self.engine, name) for name in (
                 "max_batch_size", "max_step_tokens", "prefill_chunk_size",
-                "page_size", "max_cache_pages", "prefix_cache_entries",
+                "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
             )},
             "accepts_token_ids": True,
             "options": SELECTIONS,

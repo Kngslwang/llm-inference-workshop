@@ -24,7 +24,7 @@ ENGINE_ENUMS = {
 }
 ENGINE_LIMITS = {
     "max_batch_size", "max_step_tokens", "prefill_chunk_size",
-    "page_size", "max_cache_pages", "prefix_cache_entries",
+    "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
 }
 COMPRESSION_FIELDS = {"weight_quantization", "kv_cache_quantization"}
 

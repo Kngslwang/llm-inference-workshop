@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -22,8 +23,10 @@ CHOICES = {**LAYER_CHOICES, **ENGINE_CHOICES}
 QUANTIZATION = {"weight_quantization", "kv_cache_quantization"}
 ENGINE_LIMITS = (
     "max_batch_size", "max_step_tokens", "prefill_chunk_size",
-    "page_size", "max_cache_pages", "prefix_cache_entries",
+    "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
 )
+NANO_PAGE_TOKENS = 256
+VLLM_PAGE_TOKENS = 16
 
 
 @dataclass
@@ -200,8 +203,69 @@ def stop_process(process):
         process.wait(timeout=8)
 
 
+def matched_capacity(engine):
+    context, slots = engine.max_sequence_tokens, engine.max_batch_size
+    if not context or context % NANO_PAGE_TOKENS:
+        raise ValueError("--match-capacity needs max_sequence_tokens as a multiple of 256")
+    kv_tokens = context * slots
+    if engine.max_cache_pages * engine.page_size != kv_tokens:
+        raise ValueError("--match-capacity needs max_cache_pages × page_size equal to context × batch slots")
+    if not context <= engine.prefill_chunk_size <= engine.max_step_tokens:
+        raise ValueError("--match-capacity needs prefill_chunk_size to cover a full context")
+    if (
+        engine.attention != "flash-graph" or engine.kv_cache != "contiguous"
+        or engine.parallelism != "single-gpu" or engine.prefix != "none"
+        or engine.compression.weight_quantization or engine.compression.kv_cache_quantization
+    ):
+        raise ValueError("--match-capacity requires the single-GPU flash-graph configuration with uncompressed KV")
+    return {"context_tokens": context, "batch_slots": slots, "kv_tokens": kv_tokens,
+            "max_step_tokens": engine.max_step_tokens, "prefill_chunk_size": engine.prefill_chunk_size}
+
+
+def capacity_arguments(backend, capacity):
+    context = capacity["context_tokens"]
+    slots = str(capacity["batch_slots"])
+    tokens = capacity["kv_tokens"]
+    step = str(capacity["max_step_tokens"])
+    if backend == "vllm":
+        # vLLM V1 removes one sentinel block from the usable pool.
+        return ["--max-model-len", str(context), "--max-num-seqs", slots,
+                "--max-num-batched-tokens", step, "--block-size", str(VLLM_PAGE_TOKENS),
+                "--num-gpu-blocks-override", str(tokens // VLLM_PAGE_TOKENS + 1),
+                "--no-enable-prefix-caching", "--dtype", "bfloat16"]
+    if backend == "sglang":
+        # SGLang 0.5.5 reserves two positions before clamping generated length.
+        return ["--context-length", str(context + 2), "--max-running-requests", slots,
+                "--max-total-tokens", str(tokens), "--max-prefill-tokens", step,
+                "--chunked-prefill-size", str(capacity["prefill_chunk_size"]),
+                "--cuda-graph-max-bs", slots, "--disable-radix-cache", "--dtype", "bfloat16"]
+    if backend == "nano-vllm":
+        return ["--max-model-len", str(context), "--max-num-seqs", slots,
+                "--max-num-batched-tokens", step, "--kv-cache-tokens", str(tokens), "--greedy"]
+    return []
+
+
+def verify_capacity(backend, base, capacity, metadata, log):
+    if backend == "nano-vllm":
+        observed = {key: metadata.get(key) for key in ("kv_tokens", "context_tokens", "batch_slots")}
+    elif backend == "sglang":
+        info = get_json(base.removesuffix("/v1") + "/get_server_info", 10)
+        observed = {"kv_tokens": info["max_total_num_tokens"],
+                    "context_tokens": info["context_length"] - 2, "batch_slots": info["max_running_requests"]}
+    elif backend == "vllm":
+        startup = os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0).decode(errors="replace")
+        hits = re.findall(r"GPU KV cache size: ([\d,]+) tokens", startup)
+        observed = {"kv_tokens": int(hits[-1].replace(",", "")) - VLLM_PAGE_TOKENS if hits else None}
+    else:
+        return
+    if any(value != capacity[key] for key, value in observed.items()):
+        raise RuntimeError(f"{backend} reported unexpected matched-capacity limits: {observed}")
+    print(f"  Verified {backend} KV capacity: {observed['kv_tokens']} usable token slots", file=sys.stderr,
+          flush=True)
+
+
 @contextmanager
-def launch(backend, args, engine):
+def launch(backend, args, engine, capacity):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -218,10 +282,13 @@ def launch(backend, args, engine):
                    "--model", engine.model_id]
     if backend != "unillm" and args.served_model:
         command.extend(["--served-model-name", args.served_model])
+    if capacity:
+        command.extend(capacity_arguments(backend, capacity))
     command.extend(["--port", str(port)])
+    env = dict(os.environ, VLLM_USE_V1="1") if capacity and backend == "vllm" else None
     with TemporaryFile() as log:
         process = subprocess.Popen(
-            command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env,
         )
         try:
             base = api_root(backend, f"http://127.0.0.1:{port}")
@@ -230,7 +297,7 @@ def launch(backend, args, engine):
             last_error = None
             while process.poll() is None and monotonic() - started < args.startup_timeout:
                 try:
-                    readiness(backend, base, engine, args.served_model or engine.model_id, 2)
+                    metadata = readiness(backend, base, engine, args.served_model or engine.model_id, 2)
                 except OSError as error:
                     last_error = error
                     sleep(0.5)
@@ -240,6 +307,8 @@ def launch(backend, args, engine):
                 log.seek(max(0, os.fstat(log.fileno()).st_size - 4500))
                 raise RuntimeError(f"server did not start ({last_error or process.poll()})\n"
                                    + log.read().decode(errors="replace"))
+            if capacity:
+                verify_capacity(backend, base, capacity, metadata, log)
             yield base
         finally:
             stop_process(process)
@@ -396,17 +465,38 @@ def compare_serving(args, request):
     if any(not row for row in tokens):
         raise ValueError("a benchmark prompt produced no input tokens")
     limit = args.output_tokens or request.max_new_tokens
+    capacity = matched_capacity(engine) if args.match_capacity else None
+    if capacity:
+        from .models.checkpoint import resolve_checkpoint
+        from .models.config import ModelConfig
+
+        checkpoint = ModelConfig.from_directory(resolve_checkpoint(engine.model_id))
+        if checkpoint.torch_dtype != "bfloat16":
+            raise ValueError("--match-capacity requires a BF16 checkpoint")
+        if len(tokens) > capacity["batch_slots"] or max(map(len, tokens)) + limit > capacity["context_tokens"]:
+            raise ValueError("benchmark workload exceeds the matched batch or context limit")
+        if "nano-vllm" in args.backends and max(map(len, tokens)) > NANO_PAGE_TOKENS:
+            raise ValueError("use prompts of at most 256 tokens to avoid Nano-vLLM native prefix reuse")
     input_tokens = sum(map(len, tokens))
     cases = selected_cases(engine, args.selection)
+    if capacity:
+        fixed_fields = {"attention", "kv_cache", "prefix", "parallelism", *QUANTIZATION}
+        defaults = cases["UniLLM/selected"]
+        for name, selection in cases.items():
+            if any(selection[field] != defaults[field] for field in fixed_fields):
+                raise ValueError(f"{name} changes an engine setting required for matched capacity")
     targets = {key: value for key, value in (
         ("ttft_ms", args.slo_ttft_ms), ("tpot_ms", args.slo_tpot_ms), ("latency_ms", args.slo_latency_ms),
     ) if value is not None}
     print(f"{engine.model_id} | {list(map(len, tokens))} input tokens | {limit} fixed output tokens/prompt "
           f"| {args.warmup} warmup + {args.runs} timed batches | client latency in ms", flush=True)
+    if capacity:
+        print(f"Matched BF16 capacity: {capacity['context_tokens']} tokens/request, "
+              f"{capacity['batch_slots']} batch slots, {capacity['kv_tokens']} usable KV token slots", flush=True)
     results, failures = {}, {}
     for backend in args.backends:
         url = getattr(args, f"{backend.replace('-', '_')}_url")
-        scope = launch(backend, args, engine) if args.launch_defaults else nullcontext(api_root(backend, url))
+        scope = launch(backend, args, engine, capacity) if args.launch_defaults else nullcontext(api_root(backend, url))
         try:
             with scope as base:
                 metadata = readiness(backend, base, engine, served_model, args.timeout)
@@ -442,7 +532,7 @@ def compare_serving(args, request):
         args.json_out.write_text(json.dumps({
             "model": engine.model_id, "input_lengths": list(map(len, tokens)),
             "output_limit": limit, "warmup": args.warmup, "runs": args.runs,
-            "slo_ms": targets, "results": results, "failures": failures,
+            "capacity": capacity, "slo_ms": targets, "results": results, "failures": failures,
         }, indent=2) + "\n", encoding="utf-8")
     if failures:
         raise RuntimeError("\n".join(f"{name}: {message}" for name, message in failures.items()))

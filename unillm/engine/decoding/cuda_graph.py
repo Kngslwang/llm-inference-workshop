@@ -99,11 +99,12 @@ class DecodeGraph:
 class GraphDecoder:
     """Own per-layer KV buffers and one graph per encountered batch size."""
 
-    def __init__(self, model, slots, device):
+    def __init__(self, model, slots, device, *, context_limit=None):
         self.flash_kv = load_flash_kv()
         self.model = model
         self.device = device
         self.slots = slots
+        self.context_limit = context_limit
         self.free = list(reversed(range(slots)))
         self.graphs = {}
         self.storage = None
@@ -120,7 +121,9 @@ class GraphDecoder:
     def reserve(self, length):
         if length > self.capacity:
             config = self.model.config
-            capacity = min(config.max_position_embeddings, max(64, 1 << (length - 1).bit_length()))
+            capacity = self.context_limit or min(
+                config.max_position_embeddings, max(64, 1 << (length - 1).bit_length()),
+            )
             storage = torch.empty(
                 (2, config.num_hidden_layers, self.slots, capacity, config.num_key_value_heads, self.head_dim),
                 dtype=self.dtype, device=self.device,
