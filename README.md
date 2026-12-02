@@ -1,10 +1,11 @@
-# UniLLM
+# LLM Inference Workshop
 
 ## Idea
 
-UniLLM is a hands-on tutorial for learning how LLM inference works. Run
-Qwen3-0.6B on a GPU, follow a request from prefill to decode, and measure
-what changes when you swap an attention kernel or a model layer.
+LLM Inference Workshop is a hands-on tutorial built around the UniLLM
+engine. Run Qwen3-0.6B on a GPU, follow a request from prefill to decode,
+and measure what changes when you swap an attention kernel or a model
+layer.
 
 ## Innovations
 

@@ -5,11 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "uni-llm"
 version = "0.1.0"
-description = "Configurable LLM inference engine"
+description = "Modular GPU inference engine for LLM Inference Workshop"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE.md"]
+
+[project.urls]
+Repository = "https://github.com/Kngslwang/llm-inference-workshop"
+Issues = "https://github.com/Kngslwang/llm-inference-workshop/issues"
 
 [project.optional-dependencies]
 inference = ["torch>=2.6", "safetensors>=0.4.3", "huggingface-hub>=0.30", "transformers==4.51.3"]
