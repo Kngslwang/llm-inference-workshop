@@ -92,4 +92,4 @@ class EngineConfig:
             "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
         ):
             if getattr(self, field_name) != getattr(defaults, field_name):
-                raise ValueError(f"{field_name} requires the InferenceEngine runner or uni-llm CLI")
+                raise ValueError(f"{field_name} requires the InferenceEngine runner or llm-inference-workshop CLI")

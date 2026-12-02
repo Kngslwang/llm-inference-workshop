@@ -368,7 +368,7 @@ class InferenceService:
             try:
                 self.run(job, self.validate(job), lambda _: None)
             except Exception as error:
-                print(f"UniLLM worker: {error}", flush=True)
+                print(f"LLM Inference Workshop worker: {error}", flush=True)
 
     def stop_workers(self):
         if self.ranks > 1:

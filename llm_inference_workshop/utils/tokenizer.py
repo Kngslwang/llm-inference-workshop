@@ -16,7 +16,7 @@ def load_tokenizer(model_id):
             raise RuntimeError(
                 "The fast tokenizer cannot read this checkpoint and the slow tokenizer "
                 "could not load. Install the supported inference dependencies with "
-                "python -m pip install -e '.[inference]' in the environment running UniLLM."
+                "python -m pip install -e '.[inference]' in the environment running LLM Inference Workshop."
             ) from fallback_error
 
 

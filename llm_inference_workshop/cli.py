@@ -1,4 +1,4 @@
-"""Command-line interface for UniLLM request batches."""
+"""Command-line interface for LLM Inference Workshop request batches."""
 
 import argparse
 from dataclasses import dataclass, replace
@@ -39,8 +39,8 @@ class GenerationRequest:
 
 def read_config(path: Path) -> GenerationRequest:
     root = ElementTree.parse(path).getroot()
-    if root.tag != "uni-llm" or root.attrib or (root.text or "").strip():
-        raise ValueError("expected a <uni-llm> root with settings as child elements")
+    if root.tag != "llm-inference-workshop" or root.attrib or (root.text or "").strip():
+        raise ValueError("expected a <llm-inference-workshop> root with settings as child elements")
 
     fields = {"model_id", "device", "max_new_tokens", *LAYER_CHOICES,
               *ENGINE_ENUMS, *ENGINE_LIMITS, *COMPRESSION_FIELDS}
@@ -87,7 +87,7 @@ def read_config(path: Path) -> GenerationRequest:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="uni-llm", description=__doc__)
+    parser = argparse.ArgumentParser(prog="llm-inference-workshop", description=__doc__)
     parser.add_argument("--config", required=True, type=Path, help="Path to an XML config")
     parser.add_argument("--prompt", required=True, action="append", help="Text to complete; repeat to batch")
     parser.add_argument("--out", default="-", help="Output file, or '-' or empty for stdout")
@@ -109,7 +109,7 @@ def main(argv=None) -> int:
         from .engine.runner import InferenceEngine
     except ImportError as error:
         parser.exit(
-            1, f"uni-llm: install inference dependencies with pip install '.[inference]' ({error})\n"
+            1, f"llm-inference-workshop: install inference dependencies with pip install '.[inference]' ({error})\n"
         )
 
     try:
@@ -123,7 +123,7 @@ def main(argv=None) -> int:
                 else:
                     Path(args.out).write_text(output, encoding="utf-8")
     except (OSError, ValueError, RuntimeError) as error:
-        parser.exit(1, f"uni-llm: {error}\n")
+        parser.exit(1, f"llm-inference-workshop: {error}\n")
     return 0
 
 

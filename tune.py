@@ -1,4 +1,4 @@
-"""Tune single-GPU UniLLM selections for warm, single-request chat generation."""
+"""Tune single-GPU LLM Inference Workshop selections for warm, single-request chat generation."""
 
 import argparse
 from dataclasses import replace
@@ -7,8 +7,8 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from unillm.cli import read_config
-from unillm.config import LAYER_CHOICES
+from llm_inference_workshop.cli import read_config
+from llm_inference_workshop.config import LAYER_CHOICES
 
 
 PROMPTS = (
@@ -33,12 +33,12 @@ def main():
         parser.error("output tokens and run counts must be positive")
 
     import torch
-    from unillm.engine.decoding.greedy import (
+    from llm_inference_workshop.engine.decoding.greedy import (
         generation_device, greedy_tokens, load_model, validate_token_budget,
     )
-    from unillm.models.checkpoint import resolve_checkpoint
-    from unillm.models.config import ModelConfig
-    from unillm.utils.tokenizer import encode_chat_prompt, load_tokenizer
+    from llm_inference_workshop.models.checkpoint import resolve_checkpoint
+    from llm_inference_workshop.models.config import ModelConfig
+    from llm_inference_workshop.utils.tokenizer import encode_chat_prompt, load_tokenizer
 
     base = read_config(args.config).engine
     base.require_layer_runtime()

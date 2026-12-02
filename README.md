@@ -4,22 +4,22 @@
 
 LLM Inference Workshop is a hands-on tutorial for running Qwen3-0.6B on
 a GPU. Follow a request from prefill to decode in a clickable pipeline,
-swap components in the UniLLM engine, and measure the effect on latency,
-throughput, and memory.
+swap components in the engine, and measure the effect on latency, throughput,
+and memory.
 
 ## Innovations
 
-- **A local, modular inference stack.** UniLLM owns the PyTorch model forward
-  pass, KV cache, and scheduler. Attention, cache allocation, prefix reuse,
-  and model layers are independently selectable where compatible.
+- **A local, modular inference stack.** The engine implements the PyTorch
+  model forward pass, KV cache, and scheduler. Attention, cache allocation,
+  prefix reuse, and model layers are independently selectable where compatible.
 - **Batched decode with CUDA graph replay.** FlashAttention reads
   preallocated KV rows, appends new keys and values in place, and processes
   active requests together. The engine replays the captured decoder
   forward pass for each supported batch size.
 - **Layer-by-layer performance experiments.** Compare separate and packed
   QKV, compiled RMSNorm and RoPE, fused residual normalization, and packed
-  SwiGLU. The benchmark can compare UniLLM with Nano-vLLM, SGLang, and vLLM
-  using the same prompts and matched KV capacity.
+  SwiGLU. Compare the workshop engine with Nano-vLLM, SGLang, and vLLM using
+  the same prompts and matched KV capacity.
 
 ## How to use
 
@@ -31,7 +31,7 @@ Qwen3-0.6B checkpoint if it is missing from your cache.
 
 ```bash
 python -m pip install -r requirements.txt
-python -m unillm.web
+python -m llm_inference_workshop.web
 ```
 
 Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Click a component in
@@ -53,7 +53,7 @@ CUDA versions. Start the playground with the baseline XML.
 [FlashAttention releases](https://github.com/Dao-AILab/flash-attention/releases)
 
 ```bash
-python -m unillm.web --config configs/qwen3.xml
+python -m llm_inference_workshop.web --config configs/qwen3.xml
 ```
 
 1. Enter `The capital of France is`. Use **Add prompt** to enter
@@ -71,14 +71,14 @@ The graph setting changes the attention kernel, KV storage, and decode
 dispatch together. TPOT is the metric most directly affected because
 the graph replays during decode. If the browser stops early at an EOS
 token, use the fixed-length benchmark in the next lesson to compare
-equal amounts of work. [Batched KV attention and replay](unillm/engine/decoding/cuda_graph.py#L58)
+equal amounts of work. [Batched KV attention and replay](llm_inference_workshop/engine/decoding/cuda_graph.py#L58)
 
 ### 3. Run from the terminal
 
 Run a single prompt with the baseline and write the response to stdout.
 
 ```bash
-uni-llm --config configs/qwen3.xml --prompt "The capital of France is" --out -
+llm-inference-workshop --config configs/qwen3.xml --prompt "The capital of France is" --out -
 ```
 
 To measure one module at a time, compare packed and separate QKV on the
@@ -86,7 +86,7 @@ optimized preset. The benchmark supplies the same prompt token IDs and requests
 exactly 32 output tokens for each prompt in both cases.
 
 ```bash
-python bench.py --compare-serving --launch-defaults --backends unillm \
+python bench.py --compare-serving --launch-defaults --backends workshop \
   --config configs/qwen3-graph-optimized.xml \
   --selection 'separate-qkv:qkv_projection=separate' \
   --prompt "The capital of France is" \
@@ -98,7 +98,7 @@ Compare **TPOT P50** and **Output tok/s**. The packed projection makes
 one linear call per layer and splits its output into Q, K, and V. The
 separate version makes three calls. To continue the tutorial, use the
 same command with `--selection 'eager-rms:rms_norm=eager'` and see how
-much compilation contributes. [Packed projection](unillm/layers/projection.py#L11) ·
-[RMSNorm implementation](unillm/layers/transformer.py#L28)
+much compilation contributes. [Packed projection](llm_inference_workshop/layers/projection.py#L11) ·
+[RMSNorm implementation](llm_inference_workshop/layers/transformer.py#L28)
 
 [MIT license](LICENSE) · [Third-party notices](NOTICE.md)

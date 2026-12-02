@@ -1,4 +1,4 @@
-"""Benchmark UniLLM layer choices or compare streaming serving backends."""
+"""Benchmark LLM Inference Workshop layer choices or compare streaming serving backends."""
 
 import argparse
 from dataclasses import replace
@@ -8,11 +8,11 @@ from statistics import median
 from time import perf_counter
 from xml.etree import ElementTree
 
-from unillm import EngineConfig
-from unillm.cli import read_config
-from unillm.config import LAYER_CHOICES
-from unillm.engine.attention import QKVProjection
-from unillm.metrics import generation_metrics, percentile
+from llm_inference_workshop import EngineConfig
+from llm_inference_workshop.cli import read_config
+from llm_inference_workshop.config import LAYER_CHOICES
+from llm_inference_workshop.engine.attention import QKVProjection
+from llm_inference_workshop.metrics import generation_metrics, percentile
 
 
 def positive_int(value: str) -> int:
@@ -96,13 +96,13 @@ def benchmark_cases(args, engine, distributed):
 def compare(args, request, device) -> None:
     import torch
 
-    from unillm.engine.decoding.greedy import (
+    from llm_inference_workshop.engine.decoding.greedy import (
         greedy_batch, greedy_tokens, load_model, validate_token_budget,
     )
-    from unillm.engine.parallelism.runtime import is_primary
-    from unillm.models.checkpoint import resolve_checkpoint
-    from unillm.models.config import ModelConfig
-    from unillm.utils.tokenizer import load_tokenizer
+    from llm_inference_workshop.engine.parallelism.runtime import is_primary
+    from llm_inference_workshop.models.checkpoint import resolve_checkpoint
+    from llm_inference_workshop.models.config import ModelConfig
+    from llm_inference_workshop.utils.tokenizer import load_tokenizer
 
     engine = request.engine
     engine.require_layer_runtime()
@@ -177,7 +177,7 @@ def main() -> None:
                         help="Add a request to the timed batch. Repeat for unequal prompt lengths.")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--compare-serving", action="store_true",
-                           help="Compare UniLLM selections with vLLM, SGLang, and Nano-vLLM over HTTP")
+                           help="Compare LLM Inference Workshop selections with vLLM, SGLang, and Nano-vLLM over HTTP")
     selection.add_argument("--qkv-projection", choices=[*LAYER_CHOICES["qkv_projection"], "both"],
                            help="Override the XML choice or compare separate and packed")
     selection.add_argument("--ablate-layer", choices=["all", *LAYER_CHOICES],
@@ -192,10 +192,10 @@ def main() -> None:
     parser.add_argument("--batch-size", type=positive_int, default=1, help="Preview batch size")
     parser.add_argument("--input-tokens", type=positive_int, help="Preview prompt length")
     servers = parser.add_argument_group("serving comparison")
-    servers.add_argument("--backends", nargs="+", choices=["unillm", "vllm", "sglang", "nano-vllm"],
-                         help="Backends to measure (default: unillm vllm sglang)")
+    servers.add_argument("--backends", nargs="+", choices=["workshop", "vllm", "sglang", "nano-vllm"],
+                         help="Backends to measure (default: workshop vllm sglang)")
     servers.add_argument("--selection", action="append", default=[],
-                         help="Additional UniLLM case, NAME:field=value[,field=value]")
+                         help="Additional LLM Inference Workshop case, NAME:field=value[,field=value]")
     servers.add_argument("--launch-defaults", action="store_true",
                          help="Start servers one at a time on the visible GPU(s)")
     servers.add_argument("--match-capacity", action="store_true",
@@ -203,7 +203,7 @@ def main() -> None:
     servers.add_argument("--vllm-python", help="Python interpreter for the managed vLLM server")
     servers.add_argument("--sglang-python", help="Python interpreter for the managed SGLang server")
     servers.add_argument("--nano-python", help="Python interpreter for the managed Nano-vLLM adapter")
-    servers.add_argument("--unillm-url", default="http://127.0.0.1:8765")
+    servers.add_argument("--workshop-url", default="http://127.0.0.1:8765")
     servers.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     servers.add_argument("--sglang-url", default="http://127.0.0.1:30000")
     servers.add_argument("--nano-vllm-url", help="URL of a running Nano-vLLM benchmark adapter")
@@ -222,18 +222,18 @@ def main() -> None:
         python_overrides = (args.vllm_python, args.sglang_python, args.nano_python)
         if any(python_overrides) and not args.launch_defaults:
             parser.error("server Python overrides require --launch-defaults")
-        args.backends = args.backends or ["unillm", "vllm", "sglang"]
+        args.backends = args.backends or ["workshop", "vllm", "sglang"]
         if len(args.backends) != len(set(args.backends)):
             parser.error("each backend may be selected once")
-        if args.selection and "unillm" not in args.backends:
-            parser.error("--selection requires the UniLLM backend")
+        if args.selection and "workshop" not in args.backends:
+            parser.error("--selection requires the LLM Inference Workshop backend")
         if "nano-vllm" in args.backends and not (args.launch_defaults or args.nano_vllm_url):
             parser.error("nano-vllm requires --launch-defaults or --nano-vllm-url")
         if args.match_capacity and not args.launch_defaults:
             parser.error("--match-capacity requires --launch-defaults")
         args.config = args.config or Path("configs/qwen3-graph-matched.xml" if args.match_capacity else "configs/qwen3.xml")
         try:
-            from unillm.serving_bench import compare_serving
+            from llm_inference_workshop.serving_bench import compare_serving
 
             compare_serving(args, read_config(args.config))
         except (ImportError, OSError, ElementTree.ParseError, ValueError, RuntimeError) as error:
@@ -250,7 +250,7 @@ def main() -> None:
         if args.batch_size != 1 or args.input_tokens is not None:
             parser.error("timed runs use --prompt and --extra-prompt to define the batch")
         try:
-            from unillm.engine.parallelism.runtime import inference_device
+            from llm_inference_workshop.engine.parallelism.runtime import inference_device
 
             request = read_config(args.config)
             with inference_device(request.engine.device) as device:

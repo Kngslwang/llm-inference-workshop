@@ -1,4 +1,4 @@
-"""Reciprocal decode ablation using Nano-vLLM modules and UniLLM references.
+"""Reciprocal decode ablation using Nano-vLLM modules and LLM Inference Workshop references.
 
 The Nano-side QKV shim follows Nano-vLLM's Qwen3Attention.forward. The
 upstream layers used in the reverse experiment are imported directly.
@@ -15,11 +15,11 @@ from unittest.mock import patch
 import torch
 from torch.nn import functional as F
 
-from unillm.config import EngineConfig
-from unillm.engine.attention.flash import flash_attention
-from unillm.engine.attention.standard import standard_attention
-from unillm.engine.kv_cache.contiguous import ContiguousKVCache
-from unillm.layers.transformer import RotaryEmbedding, _rms_norm, apply_rotary
+from llm_inference_workshop.config import EngineConfig
+from llm_inference_workshop.engine.attention.flash import flash_attention
+from llm_inference_workshop.engine.attention.standard import standard_attention
+from llm_inference_workshop.engine.kv_cache.contiguous import ContiguousKVCache
+from llm_inference_workshop.layers.transformer import RotaryEmbedding, _rms_norm, apply_rotary
 
 
 PROMPTS = (
@@ -217,7 +217,7 @@ def measure(engine, warmup, runs):
         "embedding": "Dense token embedding",
         "qkv": "Separate Q, K and V GEMMs",
         "qk_norm": "Eager Q/K RMSNorm",
-        "rope": "UniLLM on-demand RoPE",
+        "rope": "LLM Inference Workshop on-demand RoPE",
         "row_linear": "Dense output and MLP down projections",
         "residual": "Separate add + compiled RMSNorm",
         "swiglu": "Separate MLP gate/up + eager SwiGLU",
@@ -325,8 +325,8 @@ def install_nano_layers(stack, model, changes):
 
 
 @torch.inference_mode()
-def measure_unillm(checkpoint, warmup, runs):
-    from unillm.engine.runner import InferenceEngine
+def measure_workshop(checkpoint, warmup, runs):
+    from llm_inference_workshop.engine.runner import InferenceEngine
 
     options = EngineConfig(model_id=str(checkpoint))
     changes = {
@@ -353,15 +353,15 @@ def measure_unillm(checkpoint, warmup, runs):
             return output.logits[:, 0], (perf_counter() - start) * 1000
 
         baseline, _ = trial(model.forward_padded, flash_attention)
-        print(f"UniLLM, context lengths {tuple(t.numel() + 1 for t in tokens)}, "
+        print(f"LLM Inference Workshop, context lengths {tuple(t.numel() + 1 for t in tokens)}, "
               f"decode IDs {[token.item() for token in step_tokens]}, "
               f"{warmup} warmups + {runs} runs per case")
         print(f"{'Variant':<45} {'Median ms':>10} {'Control ms':>10} {'Δ ms':>8} {'Top-1':>7} {'Mean |Δ logit|':>15}",
               flush=True)
         cases = [
-            ("UniLLM / standard attention", (), standard_attention, model.forward_padded),
-            ("UniLLM / FlashAttention", (), flash_attention, model.forward_padded),
-            ("UniLLM / packed inputs + FlashAttention", (), flash_attention, model.forward_packed),
+            ("LLM Inference Workshop / standard attention", (), standard_attention, model.forward_padded),
+            ("LLM Inference Workshop / FlashAttention", (), flash_attention, model.forward_padded),
+            ("LLM Inference Workshop / packed inputs + FlashAttention", (), flash_attention, model.forward_packed),
             *[(label, (change,), flash_attention, model.forward_padded) for change, label in changes.items()],
             ("All four Nano-vLLM layer transplants", tuple(changes), flash_attention, model.forward_padded),
         ]
@@ -377,7 +377,7 @@ def measure_unillm(checkpoint, warmup, runs):
                 agreement = (output.argmax(-1) == baseline.argmax(-1)).sum().item()
                 error = (output.float() - baseline.float()).abs().mean().item()
                 time_ms = timed(forward, kernel)
-            control = time_ms if label == "UniLLM / FlashAttention" else timed(model.forward_padded, flash_attention)
+            control = time_ms if label == "LLM Inference Workshop / FlashAttention" else timed(model.forward_padded, flash_attention)
             print(f"{label:<45} {time_ms:10.2f} {control:10.2f} {time_ms - control:+8.2f} "
                   f"{f'{agreement}/{len(tokens)}':>7} {error:15.4f}", flush=True)
 
@@ -387,14 +387,14 @@ def main():
     parser.add_argument("--model", required=True, type=Path, help="Local Qwen3-0.6B checkpoint and tokenizer directory")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--runs", type=int, default=40)
-    parser.add_argument("--on-unillm", action="store_true", help="Transplant original Nano-vLLM layers onto UniLLM")
+    parser.add_argument("--on-workshop", action="store_true", help="Transplant original Nano-vLLM layers onto LLM Inference Workshop")
     args = parser.parse_args()
     if args.warmup < 1 or args.runs < 1 or not args.model.is_dir():
         parser.error("use a local checkpoint directory and positive warmup and run counts")
 
     checkpoint = args.model.resolve()
-    if args.on_unillm:
-        measure_unillm(checkpoint, args.warmup, args.runs)
+    if args.on_workshop:
+        measure_workshop(checkpoint, args.warmup, args.runs)
     else:
         from nanovllm import LLM
 

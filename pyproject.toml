@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "uni-llm"
+name = "llm-inference-workshop"
 version = "0.1.0"
 description = "Modular GPU inference engine for LLM Inference Workshop"
 readme = "README.md"
@@ -20,11 +20,11 @@ inference = ["torch>=2.6", "safetensors>=0.4.3", "huggingface-hub>=0.30", "trans
 sentencepiece = ["sentencepiece>=0.1.91,!=0.1.92", "protobuf"]
 
 [project.scripts]
-uni-llm = "unillm.cli:main"
-uni-llm-web = "unillm.web.__main__:main"
+llm-inference-workshop = "llm_inference_workshop.cli:main"
+llm-inference-workshop-web = "llm_inference_workshop.web.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["unillm*"]
+include = ["llm_inference_workshop*"]
 
 [tool.setuptools.package-data]
-"unillm.web" = ["static/*"]
+"llm_inference_workshop.web" = ["static/*"]

@@ -1,4 +1,4 @@
-"""Serve the UniLLM inference interface on loopback."""
+"""Serve the LLM Inference Workshop inference interface on loopback."""
 
 import argparse
 from concurrent.futures import Future
@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
     def local_host(self):
         host = self.headers.get("Host", "")
         if host.partition(":")[0] not in {"127.0.0.1", "localhost"}:
-            self.send_json(403, {"error": "Use the loopback address printed by UniLLM."})
+            self.send_json(403, {"error": "Use the loopback address printed by LLM Inference Workshop."})
             return False
         return True
 
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, self.server.service.describe())
         elif path in ASSETS:
             name, content_type = ASSETS[path]
-            data = files("unillm.web").joinpath("static").joinpath(name).read_bytes()
+            data = files("llm_inference_workshop.web").joinpath("static").joinpath(name).read_bytes()
             self.send_bytes(200, content_type, data)
         else:
             self.send_json(404, {"error": "Not found."})
@@ -194,7 +194,7 @@ def main():
                     service.stop_workers()
                     raise
                 with server:
-                    print(f"UniLLM UI: http://127.0.0.1:{server.server_port}", flush=True)
+                    print(f"LLM Inference Workshop UI: http://127.0.0.1:{server.server_port}", flush=True)
                     try:
                         server.run()
                     finally:
@@ -202,9 +202,9 @@ def main():
             finally:
                 service.close()
     except ImportError as error:
-        parser.exit(1, f"uni-llm-web: install inference dependencies with pip install '.[inference]' ({error})\n")
+        parser.exit(1, f"llm-inference-workshop-web: install inference dependencies with pip install '.[inference]' ({error})\n")
     except (RuntimeError, ValueError, OSError, ParseError) as error:
-        parser.exit(1, f"uni-llm-web: {error}\n")
+        parser.exit(1, f"llm-inference-workshop-web: {error}\n")
 
 
 if __name__ == "__main__":

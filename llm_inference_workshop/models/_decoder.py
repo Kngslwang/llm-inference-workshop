@@ -1,4 +1,4 @@
-"""Shared model and LM-head plumbing for UniLLM's decoder families."""
+"""Shared model and LM-head plumbing for LLM Inference Workshop's decoder families."""
 
 from dataclasses import dataclass
 from typing import Optional

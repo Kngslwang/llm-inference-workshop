@@ -32,7 +32,7 @@ class Qwen3MoEModel(DecoderModel):
 
     def __init__(self, config, *, qkv_projection=QKVProjection.SEPARATE):
         if config.use_sliding_window and config.sliding_window is not None:
-            raise ValueError("UniLLM Qwen3 MoE currently supports full causal attention")
+            raise ValueError("LLM Inference Workshop Qwen3 MoE currently supports full causal attention")
         super().__init__(config, Qwen3MoEDecoderLayer, qkv_projection=qkv_projection)
 
 

@@ -1,4 +1,4 @@
-"""Client-side streaming comparison of UniLLM and OpenAI-compatible servers."""
+"""Client-side streaming comparison of LLM Inference Workshop and OpenAI-compatible servers."""
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -44,7 +44,7 @@ def get_json(url, timeout):
 
 def api_root(backend, url):
     base = url.rstrip("/")
-    return base if backend == "unillm" or base.endswith("/v1") else base + "/v1"
+    return base if backend == "workshop" or base.endswith("/v1") else base + "/v1"
 
 
 def post(url, payload, timeout):
@@ -88,7 +88,7 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
     expected_input = sum(map(len, tokens))
     expected_output = len(tokens) * limit
     timing = BatchTiming([[] for _ in tokens])
-    if backend == "unillm":
+    if backend == "workshop":
         url = base + "/api/infer"
         payload = {"prompt_token_ids": tokens, "max_new_tokens": limit,
                    "selections": selections, "ignore_eos": True}
@@ -102,7 +102,7 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
 
     started = perf_counter()
     with post(url, payload, timeout) as response:
-        if backend == "unillm":
+        if backend == "workshop":
             for line in response:
                 message = json.loads(line)
                 if message["type"] == "error":
@@ -118,11 +118,11 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
                     ensure_counts(expected_output, metrics["output_tokens"], "output tokens")
                     timing.counts = tuple(item["output_tokens"] for item in message["requests"])
                     if timing.counts != (limit,) * len(tokens):
-                        raise RuntimeError(f"UniLLM did not return {limit} tokens for every prompt")
+                        raise RuntimeError(f"LLM Inference Workshop did not return {limit} tokens for every prompt")
                     # The server releases its inference lock before closing the response.
                     response.read()
                     return timing
-            raise RuntimeError("UniLLM stream closed without a result")
+            raise RuntimeError("LLM Inference Workshop stream closed without a result")
 
         usage = None
         finished = {}
@@ -151,10 +151,10 @@ def sample_batch(backend, base, model, tokens, limit, selections, timeout):
 def selected_cases(engine, variants):
     defaults = {name: getattr(engine, name) for name in CHOICES if name not in QUANTIZATION}
     defaults.update({name: getattr(engine.compression, name) or "none" for name in QUANTIZATION})
-    cases = {"UniLLM/selected": defaults}
+    cases = {"LLM Inference Workshop/selected": defaults}
     for variant in variants:
         label, sep, options = variant.partition(":")
-        name = f"UniLLM/{label.strip()}"
+        name = f"LLM Inference Workshop/{label.strip()}"
         if not (sep and label.strip() and options) or name in cases:
             raise ValueError("--selection requires a unique NAME:field=value[,field=value]")
         settings = dict(defaults)
@@ -162,7 +162,7 @@ def selected_cases(engine, variants):
         for option in options.split(","):
             key, sep, value = map(str.strip, option.partition("="))
             if not sep or key in seen or value not in CHOICES.get(key, ()):
-                raise ValueError(f"invalid or repeated UniLLM selection: {option}")
+                raise ValueError(f"invalid or repeated LLM Inference Workshop selection: {option}")
             seen.add(key)
             settings[key] = value
         cases[name] = settings
@@ -170,16 +170,16 @@ def selected_cases(engine, variants):
 
 
 def readiness(backend, base, engine, served_model, timeout):
-    metadata = get_json(base + ("/api/config" if backend == "unillm" else "/models"), timeout)
-    if backend == "unillm":
+    metadata = get_json(base + ("/api/config" if backend == "workshop" else "/models"), timeout)
+    if backend == "workshop":
         if metadata["model"] != engine.model_id:
-            raise ValueError(f"UniLLM serves {metadata['model']}, expected {engine.model_id}")
+            raise ValueError(f"LLM Inference Workshop serves {metadata['model']}, expected {engine.model_id}")
         if not metadata.get("accepts_token_ids"):
-            raise ValueError("restart UniLLM with benchmark token-ID support")
+            raise ValueError("restart LLM Inference Workshop with benchmark token-ID support")
         limits = metadata.get("engine_limits", {})
         actual = {key: getattr(engine, key) for key in ENGINE_LIMITS}
         if any(limits.get(key) != value for key, value in actual.items()):
-            raise ValueError("UniLLM scheduler/cache limits differ. Start the server with the same XML config.")
+            raise ValueError("LLM Inference Workshop scheduler/cache limits differ. Start the server with the same XML config.")
         return metadata
     if served_model not in {row["id"] for row in metadata["data"]}:
         raise ValueError(f"{backend} does not serve {served_model}. Check its model ID or --served-model.")
@@ -269,8 +269,8 @@ def launch(backend, args, engine, capacity):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    if backend == "unillm":
-        command = [sys.executable, "-m", "unillm.web", "--config", str(args.config)]
+    if backend == "workshop":
+        command = [sys.executable, "-m", "llm_inference_workshop.web", "--config", str(args.config)]
     elif backend == "vllm":
         command = [args.vllm_python or sys.executable, "-m", "vllm.entrypoints.openai.api_server",
                    "--model", engine.model_id, "--host", "127.0.0.1"]
@@ -278,9 +278,9 @@ def launch(backend, args, engine, capacity):
         command = [args.sglang_python or sys.executable, "-m", "sglang.launch_server",
                    "--model-path", engine.model_id, "--host", "127.0.0.1"]
     else:
-        command = [args.nano_python or sys.executable, "-m", "unillm.nano_server",
+        command = [args.nano_python or sys.executable, "-m", "llm_inference_workshop.nano_server",
                    "--model", engine.model_id]
-    if backend != "unillm" and args.served_model:
+    if backend != "workshop" and args.served_model:
         command.extend(["--served-model-name", args.served_model])
     if capacity:
         command.extend(capacity_arguments(backend, capacity))
@@ -481,7 +481,7 @@ def compare_serving(args, request):
     cases = selected_cases(engine, args.selection)
     if capacity:
         fixed_fields = {"attention", "kv_cache", "prefix", "parallelism", *QUANTIZATION}
-        defaults = cases["UniLLM/selected"]
+        defaults = cases["LLM Inference Workshop/selected"]
         for name, selection in cases.items():
             if any(selection[field] != defaults[field] for field in fixed_fields):
                 raise ValueError(f"{name} changes an engine setting required for matched capacity")
@@ -500,13 +500,13 @@ def compare_serving(args, request):
         try:
             with scope as base:
                 metadata = readiness(backend, base, engine, served_model, args.timeout)
-                if backend == "unillm" and (
+                if backend == "workshop" and (
                     len(tokens) > metadata["max_prompts"]
                     or max(map(len, tokens)) > metadata["max_prompt_tokens"]
                     or limit > metadata["max_new_tokens"]
                 ):
-                    raise ValueError("benchmark exceeds the UniLLM server's prompt or token limits")
-                for name, selected in (cases if backend == "unillm" else {backend: None}).items():
+                    raise ValueError("benchmark exceeds the LLM Inference Workshop server's prompt or token limits")
+                for name, selected in (cases if backend == "workshop" else {backend: None}).items():
                     try:
                         for _ in range(args.warmup):
                             sample_batch(backend, base, served_model, tokens, limit, selected, args.timeout)
