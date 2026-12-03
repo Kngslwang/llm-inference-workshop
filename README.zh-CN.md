@@ -36,7 +36,7 @@ Prompt / Token IDs
 [3. 模型执行（Prefill / Decode）]
   │  ├─ embedding (dense | vocab_parallel), graph_scope (decoder | greedy)
   │  └─ Transformer Block × N:
-  │       rms_norm ─► qkv_projection ─► rope ─► attention ◄──► KV cache (contiguous | paged, none | int8)
+  │       rms_norm ─► qkv_projection ─► rope ─► attention ◄──► KV cache (contiguous | paged, none | int8, sink-window | snapkv | fastv)
   │                                               │
   │                                               ▼
   │                                     output_projection ─► residual_norm ─► mlp
@@ -83,6 +83,7 @@ python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml
 | [`qwen3.xml`](configs/qwen3.xml) | `cuda` | `standard` | `qkv=packed`，其余全密集基线 | CUDA 基线对比预设 |
 | [`qwen3-paged.xml`](configs/qwen3-paged.xml) | `cuda` | `paged` | `scheduler=cache-aware`、`kv_cache=paged`、`prefix=radix` | 分页 KV 与前缀复用示例 |
 | [`qwen3-speculative-ngram.xml`](configs/qwen3-speculative-ngram.xml) | `auto` | `sdpa` | `decoding=ngram`、`speculative_tokens=4`、`ngram_size=3` | 零额外权重 N-gram 投机解码预设 |
+| [`qwen3-prefill-snapkv.xml`](configs/qwen3-prefill-snapkv.xml) | `auto` | `sdpa` | `prefill_compression=snapkv`、`keep_ratio=0.5`、`prefix=none` | SnapKV Prefill KV 压缩预设 |
 | [`qwen3-graph.xml`](configs/qwen3-graph.xml) | `cuda` | `flash-graph` | `input_layout=packed`、`rope=cached` | CUDA Graph 基线预设 |
 | [`qwen3-graph-separate-qkv.xml`](configs/qwen3-graph-separate-qkv.xml) | `cuda` | `flash-graph` | `qkv=separate`，开启其余层融合优化 | 独立 QKV 对照实验 |
 | [`qwen3-graph-optimized.xml`](configs/qwen3-graph-optimized.xml) | `cuda` | `flash-graph` | `qkv=packed`、`rope=cached-fused`、`rms_norm=compiled`、`residual_norm=fused`、`mlp=packed` | 单卡 CUDA 最快预设 |
@@ -182,7 +183,7 @@ python tune.py --config configs/qwen3-mps.xml --device mps
 | 多卡并行 (`tensor`, `pipeline`, `expert`, `context`) | 支持（`torchrun` / 多 GPU） | 仅 `single-gpu` | 仅 `single-gpu` | 仅 `single-gpu` |
 | Web 内存遥测 (`Peak` / `Mean MiB`) | 支持（`torch.cuda`） | 支持（`torch.mps` 采样） | 支持（`mx.get_peak_memory`） | 不可用 |
 
-## 教程导航（20 个主题共 60 篇英文交互教程）
+## 教程导航（21 个主题共 64 篇英文交互教程）
 
 Playground 管线图中的每个可点击节点与阶段都会直接跳转到以下对应教程（通过 `/tutorials/<topic>/<guide>.md` 提供渲染页面）：
 
@@ -194,6 +195,7 @@ Playground 管线图中的每个可点击节点与阶段都会直接跳转到以
 | **并行策略 (Parallelism)** | [Single GPU](tutorials/parallelism/single-gpu.md) · [Tensor Parallel](tutorials/parallelism/tensor-parallel.md) · [Pipeline Parallel](tutorials/parallelism/pipeline-parallel.md) · [Expert Parallel](tutorials/parallelism/expert-parallel.md) · [Context Parallel](tutorials/parallelism/context-parallel.md) |
 | **权重量化 (Weight Quantization)** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) · [INT4 Weights](tutorials/weight-quantization/int4-weights.md) · [FP8 Weights](tutorials/weight-quantization/fp8-weights.md) |
 | **Prefill 阶段** | [Chunked Prefill](tutorials/prefill/chunked-prefill.md) · [Standard Attention](tutorials/prefill/standard-attention.md) · [FlashAttention](tutorials/prefill/flash-attention.md) · [Paged Attention](tutorials/prefill/paged-attention.md) |
+| **Prefill 压缩** | [Original Prefill](tutorials/prefill-compression/original-prefill.md) · [Sink + Window](tutorials/prefill-compression/sink-window.md) · [SnapKV Pooling](tutorials/prefill-compression/snapkv.md) · [FastV Token Pruning](tutorials/prefill-compression/fastv.md) |
 | **Decode 阶段** | [Greedy Decoding](tutorials/decode/greedy-decoding.md) · [CUDA Graph Decoding](tutorials/decode/cuda-graph-decoding.md) |
 | **解码策略 (Decoding)** | [Normal Greedy](tutorials/decoding/normal-decoding.md) · [N-gram Lookup](tutorials/decoding/ngram-speculation.md) · [Draft Model](tutorials/decoding/draft-model-speculation.md) · [Tree Speculation](tutorials/decoding/tree-speculation.md) · [Medusa Heads](tutorials/decoding/medusa-heads.md) · [EAGLE Draft Head](tutorials/decoding/eagle-draft-head.md) |
 | **词嵌入与输出头** | [Dense Embedding](tutorials/embedding/dense-embedding.md) · [Vocab Parallel Embedding](tutorials/embedding/vocab-parallel-embedding.md) · [Dense LM Head](tutorials/lm-head/dense-lm-head.md) · [Vocab Parallel LM Head](tutorials/lm-head/vocab-parallel-lm-head.md) |

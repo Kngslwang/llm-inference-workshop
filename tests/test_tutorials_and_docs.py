@@ -1,4 +1,4 @@
-"""Automated validation for Web tutorial rendering, all 60 tutorials, and EN/ZH READMEs."""
+"""Automated validation for Web tutorial rendering, all 64 tutorials, and EN/ZH READMEs."""
 
 from html import escape
 import json
@@ -109,7 +109,7 @@ class TutorialsAndDocsTest(unittest.TestCase):
             path.relative_to(REPO_ROOT).as_posix()
             for path in (REPO_ROOT / "tutorials").glob("*/*.md")
         }
-        self.assertEqual(len(disk_paths), 60)
+        self.assertEqual(len(disk_paths), 64)
         js_paths = _extract_app_js_tutorial_paths()
         self.assertEqual(disk_paths, js_paths)
 
@@ -117,9 +117,9 @@ class TutorialsAndDocsTest(unittest.TestCase):
         pyproject_globs = _extract_pyproject_tutorial_dirs()
         self.assertEqual(disk_globs, pyproject_globs)
 
-    def test_all_60_tutorials_structure_and_links(self):
+    def test_all_64_tutorials_structure_and_links(self):
         tutorial_files = sorted((REPO_ROOT / "tutorials").glob("*/*.md"))
-        self.assertEqual(len(tutorial_files), 60)
+        self.assertEqual(len(tutorial_files), 64)
         for path in tutorial_files:
             rel = path.relative_to(REPO_ROOT).as_posix()
             text = path.read_text(encoding="utf-8")
@@ -177,7 +177,7 @@ class TutorialsAndDocsTest(unittest.TestCase):
                 resolved = (REPO_ROOT / target_file).resolve()
                 self.assertTrue(resolved.exists(), msg=f"{name}: broken relative link {target}")
 
-    def test_live_http_serves_all_60_tutorials_and_styles(self):
+    def test_live_http_serves_all_64_tutorials_and_styles(self):
         with tempfile.TemporaryDirectory() as tmp:
             checkpoint = create_tiny_qwen3_checkpoint(Path(tmp) / "qwen3_docs", torch_dtype="float32", seed=3)
             engine = EngineConfig(model_id=str(checkpoint), device="cpu", attention=AttentionBackend.SDPA)
@@ -198,7 +198,7 @@ class TutorialsAndDocsTest(unittest.TestCase):
                     self.assertIn(".tutorial-article pre", css)
 
                 tutorial_files = sorted((REPO_ROOT / "tutorials").glob("*/*.md"))
-                self.assertEqual(len(tutorial_files), 60)
+                self.assertEqual(len(tutorial_files), 64)
                 for path in tutorial_files:
                     rel = path.relative_to(REPO_ROOT).as_posix()
                     h1 = path.read_text(encoding="utf-8").splitlines()[0].removeprefix("# ").strip()
