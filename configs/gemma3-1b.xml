@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<llm-inference-workshop>
+    <model_id>google/gemma-3-1b-it</model_id>
+    <device>auto</device>
+    <attention>sdpa</attention>
+    <input_layout>dense</input_layout>
+    <embedding>dense</embedding>
+    <qkv_projection>packed</qkv_projection>
+    <rope>cached</rope>
+    <output_projection>dense</output_projection>
+    <residual_norm>separate</residual_norm>
+    <mlp>packed</mlp>
+    <lm_head>dense</lm_head>
+    <max_new_tokens>64</max_new_tokens>
+</llm-inference-workshop>

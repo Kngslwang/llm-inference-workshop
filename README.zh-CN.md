@@ -6,12 +6,14 @@
 
 LLM Inference Workshop 是一个面向教学与实验的模块化大模型推理工坊，支持在
 **NVIDIA CUDA**、**Apple Silicon（PyTorch MPS 与原生 MLX）** 以及 **CPU** 上运行
-`Qwen3`、`Qwen3 MoE` 与纯文本 `Llama 3` 模型。你可以在可点击的交互式管线界面中追踪请求从
-Prefill 到 Decode 的全过程，逐项切换引擎策略或模型算子，直接点击查看对应原理教程，并实时对比延迟、吞吐与显存变化。
+`Qwen2 / Qwen2.5`、`Qwen3`、`Qwen3 MoE`、`Mistral`、`Llama 3`、`Gemma 2 / 3` 与
+`Inkling-2-Loop` 模型。你可以在可点击的交互式管线界面中追踪请求从
+Prefill 到 Decode 的全过程，逐项切换引擎策略、权重量化方式（`int8`、`int4`、`fp8`）或模型算子，
+直接点击查看对应原理教程，并实时对比延迟、吞吐与显存变化。
 
 ## 核心特性
 
-- **全栈本地化 PyTorch 引擎**：完整自研模型前向传播、KV Cache 分配器、前缀复用树、调度器、INT8 量化与多卡并行策略，并对不兼容组合提供明确校验。
+- **全栈本地化 PyTorch 引擎**：完整自研模型前向传播（`qwen2`、`qwen3`、`qwen3_moe`、`llama`、`mistral`、`gemma2`、`gemma3_text`、`inkling2_loop`）、KV Cache 分配器、前缀复用树、调度器、运行时（`int8`、`int4`、`fp8`）与预量化（`FP8`、`AWQ`、`GPTQ`、`ModelOpt NVFP4 / MXFP8`）权重加载，以及多卡并行策略，并对不兼容组合提供明确校验。
 - **FlashAttention + CUDA Graph 批量解码**：结合持久 KV 行缓存、`decode` 批处理图捕获与预分配 pinned `host_metadata`，支持 `decoder` 与 `greedy`（含 LM Head 与 Argmax）两种捕获作用域。
 - **Apple Silicon 原生加速**：提供跨平台 PyTorch SDPA（`sdpa`）、MPS BF16 实测探针与原生 `F.rms_norm` 加速，并内置可选 Apple MLX 后端（[mlx_backend.py](llm_inference_workshop/engine/mlx_backend.py)），支持容量倍增 CoW KV 复用与单步 `mx.async_eval` 解码流水线。
 - **单模块消融与同容量对比基准**：通过 `bench.py` 和 `tune.py` 逐层隔离测量优化收益，或与 Nano-vLLM、SGLang、vLLM 进行同容量 HTTP 服务对比。
@@ -29,7 +31,7 @@ Prompt / Token IDs
   ▼
 [2. 批构建与运行器]              input_layout (dense | packed)
   │                              parallelism  (single-gpu | tensor | pipeline | expert | context)
-  │                              weight_quantization (none | int8)
+  │                              weight_quantization (none | int8 | int4 | fp8)
   ▼
 [3. 模型执行（Prefill / Decode）]
   │  ├─ embedding (dense | vocab_parallel), graph_scope (decoder | greedy)
@@ -87,6 +89,10 @@ python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml
 | [`qwen3-mps.xml`](configs/qwen3-mps.xml) | `mps` | `sdpa` | `qkv=packed`、`rope=cached`、`mlp=packed` | Apple Metal (MPS) 优化预设 |
 | [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) | `mlx` | `sdpa` | `qkv=packed`、`rope=standard`、`mlp=packed` | Apple Silicon 原生 MLX 预设 |
 | [`qwen3-cpu.xml`](configs/qwen3-cpu.xml) | `cpu` | `sdpa` | `qkv=packed`、`mlp=separate`、上限 32 tokens | 通用 CPU 预设 |
+| [`qwen2.5-0.5b.xml`](configs/qwen2.5-0.5b.xml) | `auto` | `sdpa` | `qkv=packed`、`rope=cached`、`mlp=packed` | Qwen2.5（带 QKV Bias）预设 |
+| [`mistral-7b.xml`](configs/mistral-7b.xml) | `auto` | `sdpa` | `qkv=packed`、`rope=cached`、滑动窗口 | Mistral 7B 滑动窗口预设 |
+| [`gemma3-1b.xml`](configs/gemma3-1b.xml) | `auto` | `sdpa` | `qkv=packed`、全局/局部混合双 RoPE | Gemma 3 1B 纯文本预设 |
+| [`inkling2-mini.xml`](configs/inkling2-mini.xml) | `auto` | `standard` | `qkv=separate`、`mlp=separate`、循环层结构 | Inkling-2-Mini NVFP4 MoE 预设 |
 
 ## 实操实验指南
 
@@ -166,7 +172,8 @@ python tune.py --config configs/qwen3-mps.xml --device mps
 | CUDA Graph Scope (`decoder`, `greedy`) | 支持（`flash-graph`） | 不支持 | 仅 `decoder` | 不支持 |
 | KV Cache (`contiguous`, `paged`) | 支持 | 支持 | 仅 `contiguous`（CoW） | 支持 |
 | 前缀复用 (`none`, `apc`, `radix`) | 支持 | 支持 | 支持 | 支持 |
-| INT8 量化（权重 / KV Cache） | 支持 | 支持 | 不支持 | 支持 |
+| 权重量化 (`int8` / `int4` / `fp8`) 与 INT8 KV Cache | 支持 | 支持 | 不支持 | 支持 |
+| 模型家族 (PyTorch) | `qwen2`、`qwen3`、`qwen3_moe`、`llama`、`mistral`、`gemma2`、`gemma3_text`、`inkling2_loop` | 与 CUDA 一致 | `qwen2`、`qwen3`、`llama`、`mistral` | 与 CUDA 一致 |
 | RoPE (`standard`, `cached`) | 支持 | 支持 | 支持 | 支持 |
 | RoPE (`cached-fused`, `cached-qk-fused`) | 支持 | 回退 Eager | 不支持 | 回退 Eager |
 | RMSNorm (`compiled`) / Residual (`fused`) | 支持 | 回退 Eager | 不支持（仅 `eager` / `separate`） | 回退 Eager |
@@ -174,7 +181,7 @@ python tune.py --config configs/qwen3-mps.xml --device mps
 | 多卡并行 (`tensor`, `pipeline`, `expert`, `context`) | 支持（`torchrun` / 多 GPU） | 仅 `single-gpu` | 仅 `single-gpu` | 仅 `single-gpu` |
 | Web 内存遥测 (`Peak` / `Mean MiB`) | 支持（`torch.cuda`） | 支持（`torch.mps` 采样） | 支持（`mx.get_peak_memory`） | 不可用 |
 
-## 教程导航（19 个主题共 52 篇英文交互教程）
+## 教程导航（19 个主题共 54 篇英文交互教程）
 
 Playground 管线图中的每个可点击节点与阶段都会直接跳转到以下对应教程（通过 `/tutorials/<topic>/<guide>.md` 提供渲染页面）：
 
@@ -184,7 +191,7 @@ Playground 管线图中的每个可点击节点与阶段都会直接跳转到以
 | **前缀复用 (Prefix Reuse)** | [No Reuse](tutorials/prefix-reuse/no-reuse.md) · [Hash-Based APC](tutorials/prefix-reuse/hash-based-apc.md) · [Radix Tree](tutorials/prefix-reuse/radix-tree.md) |
 | **输入布局 (Input Layout)** | [Dense Tokens](tutorials/input-layout/dense-tokens.md) · [Packed Tokens](tutorials/input-layout/packed-tokens.md) |
 | **并行策略 (Parallelism)** | [Single GPU](tutorials/parallelism/single-gpu.md) · [Tensor Parallel](tutorials/parallelism/tensor-parallel.md) · [Pipeline Parallel](tutorials/parallelism/pipeline-parallel.md) · [Expert Parallel](tutorials/parallelism/expert-parallel.md) · [Context Parallel](tutorials/parallelism/context-parallel.md) |
-| **权重量化 (Weight Quantization)** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) |
+| **权重量化 (Weight Quantization)** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) · [INT4 Weights](tutorials/weight-quantization/int4-weights.md) · [FP8 Weights](tutorials/weight-quantization/fp8-weights.md) |
 | **Prefill 阶段** | [Chunked Prefill](tutorials/prefill/chunked-prefill.md) · [Standard Attention](tutorials/prefill/standard-attention.md) · [FlashAttention](tutorials/prefill/flash-attention.md) · [Paged Attention](tutorials/prefill/paged-attention.md) |
 | **Decode 阶段** | [Greedy Decoding](tutorials/decode/greedy-decoding.md) · [CUDA Graph Decoding](tutorials/decode/cuda-graph-decoding.md) |
 | **词嵌入与输出头** | [Dense Embedding](tutorials/embedding/dense-embedding.md) · [Vocab Parallel Embedding](tutorials/embedding/vocab-parallel-embedding.md) · [Dense LM Head](tutorials/lm-head/dense-lm-head.md) · [Vocab Parallel LM Head](tutorials/lm-head/vocab-parallel-lm-head.md) |

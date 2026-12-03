@@ -5,17 +5,21 @@
 ## Overview
 
 LLM Inference Workshop is a hands-on, modular inference stack for running
-`Qwen3`, `Qwen3 MoE`, and text-only `Llama 3` models across **NVIDIA CUDA**,
-**Apple Silicon (PyTorch MPS & native MLX)**, and **CPU**. Follow a request
-from prefill to decode inside a clickable pipeline playground, swap individual
-engine policies or model layers, read component tutorials inline, and measure
-the exact impact on latency, throughput, and memory.
+`Qwen2 / Qwen2.5`, `Qwen3`, `Qwen3 MoE`, `Mistral`, `Llama 3`, `Gemma 2 / 3`, and
+`Inkling-2-Loop` models across **NVIDIA CUDA**, **Apple Silicon (PyTorch MPS & native MLX)**,
+and **CPU**. Follow a request from prefill to decode inside a clickable pipeline
+playground, swap individual engine policies, quantization schemes (`int8`, `int4`,
+`fp8`), or model layers, read component tutorials inline, and measure the exact impact
+on latency, throughput, and memory.
 
 ## Key Innovations
 
-- **Modular local PyTorch engine:** Owns the model forward pass, KV cache
-  allocators, prefix reuse trees, scheduler, quantization paths, and multi-GPU
-  parallelism strategies with explicit compatibility validation.
+- **Modular local PyTorch engine:** Owns the model forward pass (`qwen2`,
+  `qwen3`, `qwen3_moe`, `llama`, `mistral`, `gemma2`, `gemma3_text`,
+  `inkling2_loop`), KV cache allocators, prefix reuse trees, scheduler,
+  runtime (`int8`, `int4`, `fp8`) and pre-quantized (`FP8`, `AWQ`, `GPTQ`,
+  `ModelOpt NVFP4 / MXFP8`) weight paths, and multi-GPU parallelism strategies
+  with explicit compatibility validation.
 - **Batched decode with CUDA graph replay:** Persistent KV rows with
   FlashAttention 2 (`flash-graph`), preallocated pinned host metadata, and
   configurable capture scope (`decoder` forward or `decoder + lm_head + argmax`).
@@ -41,7 +45,7 @@ Prompt / Token IDs
   ▼
 [2. Batch & model runner]          input_layout (dense | packed)
   │                                parallelism  (single-gpu | tensor | pipeline | expert | context)
-  │                                weight_quantization (none | int8)
+  │                                weight_quantization (none | int8 | int4 | fp8)
   ▼
 [3. Model execution (Prefill / Decode)]
   │  ├─ embedding (dense | vocab_parallel), graph_scope (decoder | greedy)
@@ -100,6 +104,10 @@ python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml
 | [`qwen3-mps.xml`](configs/qwen3-mps.xml) | `mps` | `sdpa` | `qkv=packed`, `rope=cached`, `mlp=packed` | Apple Metal (PyTorch MPS) preset |
 | [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) | `mlx` | `sdpa` | `qkv=packed`, `rope=standard`, `mlp=packed` | Native Apple Silicon MLX preset |
 | [`qwen3-cpu.xml`](configs/qwen3-cpu.xml) | `cpu` | `sdpa` | `qkv=packed`, `mlp=separate`, 32 max tokens | Portable CPU preset |
+| [`qwen2.5-0.5b.xml`](configs/qwen2.5-0.5b.xml) | `auto` | `sdpa` | `qkv=packed`, `rope=cached`, `mlp=packed` | Qwen2.5 (`qkv_bias=True`) preset |
+| [`mistral-7b.xml`](configs/mistral-7b.xml) | `auto` | `sdpa` | `qkv=packed`, `rope=cached`, sliding window | Mistral 7B sliding-window preset |
+| [`gemma3-1b.xml`](configs/gemma3-1b.xml) | `auto` | `sdpa` | `qkv=packed`, hybrid global/sliding dual RoPE | Gemma 3 1B text preset |
+| [`inkling2-mini.xml`](configs/inkling2-mini.xml) | `auto` | `standard` | `qkv=separate`, `mlp=separate`, looped core | Inkling-2-Mini NVFP4 MoE preset |
 
 ## Hands-on Experiments
 
@@ -188,7 +196,8 @@ to isolate TorchInductor compilation gains. See
 | CUDA Graph Scope (`decoder`, `greedy`) | Yes (`flash-graph`) | No | `decoder` only (no-op) | No |
 | KV Cache (`contiguous`, `paged`) | Yes | Yes | `contiguous` (CoW) | Yes |
 | Prefix Reuse (`none`, `apc`, `radix`) | Yes | Yes | Yes | Yes |
-| Quantization (INT8 weights / KV) | Yes | Yes | No | Yes |
+| Quantization (INT8 / INT4 / FP8 weights, INT8 KV) | Yes | Yes | No | Yes |
+| Model Families (PyTorch) | `qwen2`, `qwen3`, `qwen3_moe`, `llama`, `mistral`, `gemma2`, `gemma3_text`, `inkling2_loop` | Same as CUDA | `qwen2`, `qwen3`, `llama`, `mistral` | Same as CUDA |
 | RoPE (`standard`, `cached`) | Yes | Yes | Yes | Yes |
 | RoPE (`cached-fused`, `cached-qk-fused`) | Yes | Eager fallback | No | Eager fallback |
 | RMSNorm (`compiled`), Residual (`fused`) | Yes | Eager fallback | No (`eager` / `separate`) | Eager fallback |
@@ -196,7 +205,7 @@ to isolate TorchInductor compilation gains. See
 | Parallelism (`tensor`, `pipeline`, `expert`, `context`) | Yes (`torchrun` / multi-GPU) | `single-gpu` only | `single-gpu` only | `single-gpu` only |
 | Web Memory Telemetry (`Peak` / `Mean MiB`) | Yes (`torch.cuda`) | Yes (sampled `torch.mps`) | Yes (`mx.get_peak_memory`) | Unavailable |
 
-## Tutorials Index (52 Guides Across 19 Topics)
+## Tutorials Index (54 Guides Across 19 Topics)
 
 Every interactive component in the Web Playground links directly to its
 corresponding Markdown guide (served at `/tutorials/<topic>/<guide>.md`):
@@ -207,7 +216,7 @@ corresponding Markdown guide (served at `/tutorials/<topic>/<guide>.md`):
 | **Prefix Reuse** | [No Reuse](tutorials/prefix-reuse/no-reuse.md) · [Hash-Based APC](tutorials/prefix-reuse/hash-based-apc.md) · [Radix Tree](tutorials/prefix-reuse/radix-tree.md) |
 | **Input Layout** | [Dense Tokens](tutorials/input-layout/dense-tokens.md) · [Packed Tokens](tutorials/input-layout/packed-tokens.md) |
 | **Parallelism** | [Single GPU](tutorials/parallelism/single-gpu.md) · [Tensor Parallel](tutorials/parallelism/tensor-parallel.md) · [Pipeline Parallel](tutorials/parallelism/pipeline-parallel.md) · [Expert Parallel](tutorials/parallelism/expert-parallel.md) · [Context Parallel](tutorials/parallelism/context-parallel.md) |
-| **Weight Compression** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) |
+| **Weight Compression** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) · [INT4 Weights](tutorials/weight-quantization/int4-weights.md) · [FP8 Weights](tutorials/weight-quantization/fp8-weights.md) |
 | **Prefill Phase** | [Chunked Prefill](tutorials/prefill/chunked-prefill.md) · [Standard Attention](tutorials/prefill/standard-attention.md) · [FlashAttention](tutorials/prefill/flash-attention.md) · [Paged Attention](tutorials/prefill/paged-attention.md) |
 | **Decode Phase** | [Greedy Decoding](tutorials/decode/greedy-decoding.md) · [CUDA Graph Decoding](tutorials/decode/cuda-graph-decoding.md) |
 | **Embedding & LM Head** | [Dense Embedding](tutorials/embedding/dense-embedding.md) · [Vocab Parallel Embedding](tutorials/embedding/vocab-parallel-embedding.md) · [Dense LM Head](tutorials/lm-head/dense-lm-head.md) · [Vocab Parallel LM Head](tutorials/lm-head/vocab-parallel-lm-head.md) |
