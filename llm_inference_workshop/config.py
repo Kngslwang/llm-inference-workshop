@@ -30,7 +30,7 @@ ENGINE_CHOICES = {
     "prefix": tuple(value.value for value in PrefixStrategy),
     "attention": tuple(value.value for value in AttentionBackend),
     "graph_scope": tuple(value.value for value in GraphScope),
-    "weight_quantization": ("none", "int8"),
+    "weight_quantization": ("none", "int8", "int4", "fp8"),
     "kv_cache_quantization": ("none", "int8"),
     "parallelism": tuple(value.value for value in ParallelismStrategy),
 }

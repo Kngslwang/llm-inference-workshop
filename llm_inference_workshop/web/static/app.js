@@ -7,7 +7,7 @@ const engineFields = {
   prefix: ["Prefix reuse", {none: "No reuse", apc: "Hash-based APC", radix: "Radix tree"}],
   attention: ["Attention backend", {standard: "Standard", sdpa: "PyTorch SDPA", flash: "CUDA FlashAttention", "flash-graph": "FlashAttention + CUDA graphs", paged: "Blockwise paged"}],
   graph_scope: ["CUDA graph scope", {decoder: "Decoder forward", greedy: "Decoder + LM head + greedy selection"}],
-  weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights"}],
+  weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights", int4: "INT4 weights", fp8: "FP8 weights"}],
   kv_cache_quantization: ["KV compression", {none: "Original precision", int8: "INT8 KV cache"}],
   parallelism: ["Parallelism", {"single-gpu": "Single device", tensor: "Tensor parallel", pipeline: "Pipeline placement", expert: "Expert parallel", context: "Context parallel"}],
 };
@@ -29,7 +29,7 @@ const tutorials = {
   prefix: ["prefix-reuse", {none: "no-reuse", apc: "hash-based-apc", radix: "radix-tree"}],
   attention: ["attention", {standard: "standard-attention", sdpa: "sdpa-attention", flash: "flash-attention", "flash-graph": "flash-attention-with-cuda-graphs", paged: "paged-attention"}],
   graph_scope: ["cuda-graph-scope", {decoder: "decoder-forward", greedy: "decoder-with-lm-head-and-greedy-selection"}],
-  weight_quantization: ["weight-quantization", {none: "original-precision", int8: "int8-weights"}],
+  weight_quantization: ["weight-quantization", {none: "original-precision", int8: "int8-weights", int4: "int4-weights", fp8: "fp8-weights"}],
   kv_cache_quantization: ["kv-cache-quantization", {none: "original-precision", int8: "int8-kv-cache"}],
   parallelism: ["parallelism", {"single-gpu": "single-gpu", tensor: "tensor-parallel", pipeline: "pipeline-parallel", expert: "expert-parallel", context: "context-parallel"}],
   input_layout: ["input-layout", {dense: "dense-tokens", packed: "packed-tokens"}],
@@ -396,7 +396,7 @@ function unsupported(key, value) {
     if (key === "attention" && ["flash", "flash-graph", "paged"].includes(value)) return "PyTorch only";
     if (key === "graph_scope" && value === "greedy") return "PyTorch only";
     if (key === "kv_cache" && value === "paged") return "PyTorch only";
-    if (key === "weight_quantization" && value === "int8") return "PyTorch only";
+    if (key === "weight_quantization" && value !== "none") return "PyTorch only";
     if (key === "kv_cache_quantization" && value === "int8") return "PyTorch only";
     if (key === "rms_norm" && value === "compiled") return "PyTorch only";
     if (key === "residual_norm" && value === "fused") return "PyTorch only";

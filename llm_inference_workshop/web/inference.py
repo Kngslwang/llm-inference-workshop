@@ -24,6 +24,7 @@ from ..metrics import generation_metrics, percentile
 from ..models import QWEN3_0_6B
 from ..models.checkpoint import resolve_checkpoint
 from ..models.config import ModelConfig
+from ..models.registry import MODEL_REGISTRY, SUPPORTED_MODEL_TYPES
 from ..utils.tokenizer import encode_chat_prompt, load_tokenizer
 
 
@@ -161,6 +162,7 @@ class InferenceService:
     def describe(self):
         defaults = {name: getattr(self.engine, name) for name in SELECTIONS if name not in QUANTIZATION_FIELDS}
         defaults.update({name: getattr(self.engine.compression, name) or "none" for name in QUANTIZATION_FIELDS})
+        spec = MODEL_REGISTRY.get(self.config.model_type) if self.config is not None else None
         return {
             "model": self.engine.model_id,
             "device": self.hardware,
@@ -171,11 +173,14 @@ class InferenceService:
             "mlx_available": self.mlx_available,
             "flash_graph_available": self.flash_graph_available,
             "qk_norm_compatible": (
-                self.config.model_type in ("qwen3", "qwen3_moe") if self.config is not None
+                spec.supports_qk_norm if spec is not None
                 else True if self.engine.model_id == QWEN3_0_6B else None
             ),
-            "expert_compatible": (self.config.model_type == "qwen3_moe" if self.config is not None else
-                                  False if self.engine.model_id == QWEN3_0_6B else None),
+            "expert_compatible": (
+                spec.supports_expert_parallel if spec is not None
+                else False if self.engine.model_id == QWEN3_0_6B else None
+            ),
+            "supported_model_types": list(SUPPORTED_MODEL_TYPES),
             "max_new_tokens": MAX_NEW_TOKENS,
             "default_max_new_tokens": self.default_max_new_tokens,
             "max_prompt_tokens": MAX_PROMPT_TOKENS,
@@ -335,7 +340,10 @@ class InferenceService:
     def generate(self, limit, ordered, runs, parallel, reloaded, emit):
         emit({"type": "status", "message": "Generating…"})
         primary = not parallel or dist.get_rank() == 0
-        devices = (self.device,) if self.device.type == "mlx" else (self.model.model.pipeline_devices or (self.device,))
+        devices = (
+            (self.device,) if self.device.type == "mlx"
+            else (getattr(self.model.model, "pipeline_devices", ()) or (self.device,))
+        )
         with torch.inference_mode(), GpuMemory(devices) as memory:
             start = perf_counter()
             while self.runner.has_work:

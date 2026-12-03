@@ -79,8 +79,9 @@ def read_config(path: Path) -> GenerationRequest:
     compression = {}
     for name in COMPRESSION_FIELDS & settings.keys():
         value = settings.pop(name)
-        if value not in ("none", "int8"):
-            raise ValueError(f"{name} must be none or int8")
+        allowed = ENGINE_CHOICES[name]
+        if value not in allowed:
+            raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
         compression[name] = value if value != "none" else None
     settings["compression"] = CompressionConfig(**compression)
     return GenerationRequest(EngineConfig(**settings), max_new_tokens)

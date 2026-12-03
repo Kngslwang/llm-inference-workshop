@@ -86,6 +86,10 @@ class InferenceEngine:
             AttentionBackend.FLASH_GRAPH: flash_attention,
             AttentionBackend.PAGED: paged_attention,
         }
+        if options.attention == AttentionBackend.FLASH and getattr(model.config, "model_type", "") in (
+            "inkling2_loop", "inkling2_loop_text"
+        ):
+            raise ValueError("Inkling-2-Loop requires standard, sdpa, or paged attention")
         self.attention = self.backends[options.attention]
         self.graph_decoder = None
         if options.attention == AttentionBackend.FLASH_GRAPH:
@@ -136,8 +140,8 @@ class InferenceEngine:
         KVCacheAllocation(options.kv_cache)
         quant = options.compression
         PrefixStrategy(options.prefix)
-        if quant.weight_quantization not in (None, "int8") or quant.kv_cache_quantization not in (None, "int8"):
-            raise ValueError("compression supports none and int8 for weights and KV independently")
+        if quant.weight_quantization not in (None, "int8", "int4", "fp8") or quant.kv_cache_quantization not in (None, "int8"):
+            raise ValueError("compression supports none, int8, int4, and fp8 weights, and none or int8 KV")
         if attention in (AttentionBackend.FLASH, AttentionBackend.FLASH_GRAPH) and device_type != "cuda":
             raise ValueError("FlashAttention requires a CUDA device")
         if attention is AttentionBackend.PAGED and options.kv_cache != KVCacheAllocation.PAGED:
@@ -172,7 +176,7 @@ class InferenceEngine:
             raise ValueError("context parallelism requires standard attention and uncompressed contiguous KV")
         if quant.weight_quantization and (shard or parallel in (ParallelismStrategy.TENSOR, ParallelismStrategy.EXPERT)
                                           or options.mlp != "separate"):
-            raise ValueError("INT8 weights require unsharded layers and a separate gate/up MLP")
+            raise ValueError("quantized weights require unsharded layers and a separate gate/up MLP")
         if options.decoding != "normal":
             raise ValueError("the runner supports normal greedy decoding")
 
