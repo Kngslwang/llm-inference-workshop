@@ -6,6 +6,8 @@ import torch
 from torch import Tensor
 from torch.nn.functional import scaled_dot_product_attention
 
+from .standard import standard_attention
+
 try:
     from torch.nn.attention.bias import causal_lower_right
 except ImportError:
@@ -16,8 +18,16 @@ def sdpa_attention(
     query: Tensor, key: Tensor, value: Tensor, *,
     layer_idx: int, cache: object, cache_position: Tensor,
     attention_mask: Optional[Tensor], scale: float, metadata: object,
+    sliding_window: Optional[int] = None, softcap: Optional[float] = None,
 ) -> Tensor:
-    """Compute grouped-query causal attention via PyTorch SDPA."""
+    """Compute grouped-query causal attention via PyTorch SDPA (or exact eager math when softcapped)."""
+    if softcap is not None:
+        return standard_attention(
+            query, key, value, layer_idx=layer_idx, cache=cache, cache_position=cache_position,
+            attention_mask=attention_mask, scale=scale, metadata=metadata,
+            sliding_window=sliding_window, softcap=softcap,
+        )
+
     past_length = 0
     if cache is not None:
         past_length = cache.get_seq_length(layer_idx)
@@ -32,7 +42,7 @@ def sdpa_attention(
     query_len, key_len = query.size(-2), key.size(-2)
     enable_gqa = query.size(1) != key.size(1)
 
-    if attention_mask is None:
+    if attention_mask is None and sliding_window is None:
         if query_len == 1:
             return scaled_dot_product_attention(
                 query, key, value, is_causal=False, scale=scale, enable_gqa=enable_gqa,
@@ -60,14 +70,23 @@ def sdpa_attention(
 
     query_slots = torch.arange(past_length, key_length, device=query.device)
     key_slots = torch.arange(key_length, device=query.device)
-    allowed = (key_slots <= query_slots[:, None]) & attention_mask[:, None, None, :].to(
-        device=query.device, dtype=torch.bool
-    )
-    has_allowed = allowed.any(dim=-1, keepdim=True)
-    # Substitute all-True for fully masked rows so softmax stays finite, then zero them out.
-    safe_mask = allowed | ~has_allowed
-    output = scaled_dot_product_attention(
-        query, key, value, attn_mask=safe_mask, is_causal=False,
+    allowed = key_slots <= query_slots[:, None]
+    if sliding_window is not None:
+        if sliding_window < 1:
+            raise ValueError("sliding_window must be positive")
+        allowed = allowed & ((query_slots[:, None] - key_slots) < sliding_window)
+    if attention_mask is not None:
+        allowed = allowed & attention_mask[:, None, None, :].to(
+            device=query.device, dtype=torch.bool
+        )
+        has_allowed = allowed.any(dim=-1, keepdim=True)
+        safe_mask = allowed | ~has_allowed
+        output = scaled_dot_product_attention(
+            query, key, value, attn_mask=safe_mask, is_causal=False,
+            scale=scale, enable_gqa=enable_gqa,
+        )
+        return output.masked_fill(~has_allowed, 0)
+    return scaled_dot_product_attention(
+        query, key, value, attn_mask=allowed, is_causal=False,
         scale=scale, enable_gqa=enable_gqa,
     )
-    return output.masked_fill(~has_allowed, 0)

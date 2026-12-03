@@ -7,6 +7,7 @@ PyTorch's capture pattern. https://docs.pytorch.org/docs/stable/notes/cuda.html#
 import torch
 
 from . import GraphScope
+from ...models.registry import get_model_spec
 
 
 def load_flash_kv():
@@ -26,6 +27,9 @@ class DecodeSlot:
         self.lengths = [0] * decoder.model.config.num_hidden_layers
 
     def get_seq_length(self, layer_idx=0):
+        return self.lengths[layer_idx]
+
+    def get_logical_length(self, layer_idx=0):
         return self.lengths[layer_idx]
 
     def update(self, key, value, layer_idx):
@@ -127,8 +131,9 @@ class GraphDecoder:
         self.capacity = 0
         self.capture_stream = torch.cuda.Stream(device=device)
         config = model.config
-        if config.model_type == "qwen3_moe":
-            raise ValueError("flash-graph requires a dense decoder checkpoint")
+        spec = get_model_spec(config.model_type)
+        if not spec.supports_flash_graph or (config.use_sliding_window and config.sliding_window is not None):
+            raise ValueError("flash-graph requires a full-attention dense decoder checkpoint")
         self.head_dim = config.head_dim or config.hidden_size // config.num_attention_heads
         self.dtype = model.get_input_embeddings().weight.dtype
         if self.dtype not in (torch.float16, torch.bfloat16):

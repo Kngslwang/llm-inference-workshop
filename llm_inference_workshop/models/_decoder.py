@@ -13,6 +13,13 @@ from ..layers.transformer import RMSNorm, RotaryEmbedding
 from .config import ModelConfig
 
 
+def _logical_seq_length(cache, layer_idx: int = 0) -> int:
+    if cache is None:
+        return 0
+    getter = getattr(cache, "get_logical_length", None)
+    return getter(layer_idx) if getter is not None else cache.get_seq_length(layer_idx)
+
+
 @dataclass
 class DecoderOutput:
     last_hidden_state: Tensor
@@ -39,7 +46,8 @@ class DecoderModule(nn.Module):
         directory = resolve_checkpoint(source)
         if config is None:
             config = ModelConfig.from_directory(directory)
-        if config.model_type != cls.model_type:
+        allowed = getattr(cls, "supported_model_types", (cls.model_type,))
+        if config.model_type not in allowed:
             raise ValueError(f"{cls.__name__} cannot load a {config.model_type} checkpoint")
         if torch_dtype == "auto":
             dtype = config.torch_dtype
@@ -64,7 +72,10 @@ class DecoderModule(nn.Module):
             with torch.no_grad():
                 module.weight[module.padding_idx].zero_()
         if isinstance(module, RMSNorm):
-            nn.init.ones_(module.weight)
+            if module.unit_offset:
+                nn.init.zeros_(module.weight)
+            else:
+                nn.init.ones_(module.weight)
 
 
 class DecoderModel(DecoderModule):
@@ -103,7 +114,7 @@ class DecoderModel(DecoderModule):
             raise ValueError("past_key_values requires use_cache=True")
 
         if cache_position is None:
-            offset = 0 if cache is None else cache.get_seq_length()
+            offset = _logical_seq_length(cache)
             cache_position = torch.arange(
                 offset, offset + input_ids.size(1), device=input_ids.device
             )
@@ -182,15 +193,16 @@ class DecoderForCausalLM(DecoderModule):
         if width == 1 and min(lengths) == 1:
             input_ids = torch.stack(sequences)
             positions = torch.tensor(
-                [cache.get_seq_length() for cache in past_key_values], device=device, dtype=torch.long,
+                [_logical_seq_length(cache) for cache in past_key_values], device=device, dtype=torch.long,
             ).unsqueeze(1)
 
             def attend_decode(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
+                extra = {k: kwargs[k] for k in ("sliding_window", "softcap") if kwargs.get(k) is not None}
                 return torch.cat([
                     attention_kernel(
                         query[index:index + 1], key[index:index + 1], value[index:index + 1],
                         layer_idx=layer_idx, cache=seq_cache, cache_position=cache_position[index],
-                        scale=scale, attention_mask=None, metadata=None,
+                        scale=scale, attention_mask=None, metadata=None, **extra,
                     )
                     for index, seq_cache in enumerate(cache)
                 ], dim=0)
@@ -206,19 +218,20 @@ class DecoderForCausalLM(DecoderModule):
             for tokens, length in zip(sequences, lengths)
         ])
         slots = torch.arange(width, device=device)
-        starts = torch.tensor([cache.get_seq_length() for cache in past_key_values], device=device)
+        starts = torch.tensor([_logical_seq_length(cache) for cache in past_key_values], device=device)
         positions = (starts[:, None] + slots).masked_fill(
             slots >= torch.tensor(lengths, device=device)[:, None], 0
         )
 
         def attend(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
+            extra = {k: kwargs[k] for k in ("sliding_window", "softcap") if kwargs.get(k) is not None}
             rows = []
             for index, (length, seq_cache) in enumerate(zip(lengths, cache)):
                 row = slice(index, index + 1)
                 output = attention_kernel(
                     query[row, :, :length], key[row, :, :length], value[row, :, :length],
                     layer_idx=layer_idx, cache=seq_cache, cache_position=cache_position[index, :length],
-                    scale=scale, attention_mask=None, metadata=None,
+                    scale=scale, attention_mask=None, metadata=None, **extra,
                 )
                 rows.append(torch.nn.functional.pad(output, (0, 0, 0, width - length)))
             return torch.cat(rows, dim=0)
@@ -248,7 +261,7 @@ class DecoderForCausalLM(DecoderModule):
         all_ones = all(length == 1 for length in lengths)
         if all_ones:
             position_ids = torch.tensor(
-                [cache.get_seq_length() for cache in caches], device=device, dtype=torch.long,
+                [_logical_seq_length(cache) for cache in caches], device=device, dtype=torch.long,
             )
             last_indices = None
         else:
@@ -256,7 +269,7 @@ class DecoderForCausalLM(DecoderModule):
             last_indices = []
             end = 0
             for length, cache in zip(lengths, caches):
-                start = cache.get_seq_length()
+                start = _logical_seq_length(cache)
                 positions.append(torch.arange(start, start + length, device=device))
                 end += length
                 last_indices.append(end - 1)
@@ -265,6 +278,7 @@ class DecoderForCausalLM(DecoderModule):
         split_size = 1 if all_ones else lengths
 
         def attend(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
+            extra = {k: kwargs[k] for k in ("sliding_window", "softcap") if kwargs.get(k) is not None}
             parts = zip(
                 query.split(split_size, dim=-2), key.split(split_size, dim=-2),
                 value.split(split_size, dim=-2), cache, cache_position.split(split_size),
@@ -272,7 +286,7 @@ class DecoderForCausalLM(DecoderModule):
             return torch.cat([
                 attention_kernel(q, k, v, layer_idx=layer_idx, cache=seq_cache,
                                  cache_position=pos, scale=scale,
-                                 attention_mask=None, metadata=None)
+                                 attention_mask=None, metadata=None, **extra)
                 for q, k, v, seq_cache, pos in parts
             ], dim=-2)
 

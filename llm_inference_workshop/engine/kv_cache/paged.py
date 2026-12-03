@@ -56,9 +56,19 @@ class PagedKVCache:
         self.pool = pool
         self.tables = {}
         self.lengths = {}
+        self._evicted = {}
 
     def get_seq_length(self, layer_idx=0):
         return self.lengths.get(layer_idx, 0)
+
+    def get_logical_length(self, layer_idx=0):
+        return self.get_seq_length(layer_idx) + self._evicted.get(layer_idx, 0)
+
+    def record_eviction(self, layer_idx, dropped):
+        if dropped < 0:
+            raise ValueError("dropped token count cannot be negative")
+        if dropped:
+            self._evicted[layer_idx] = self._evicted.get(layer_idx, 0) + dropped
 
     def append(self, key, value, layer_idx):
         pages = self.tables.setdefault(layer_idx, [])
@@ -113,12 +123,24 @@ class PagedKVCache:
                 child.lengths[layer] = length
                 for page in child.tables[layer]:
                     page.refs += 1
+            if self._evicted and all(stored == length for stored in self.lengths.values()):
+                child._evicted = dict(self._evicted)
+            conv = getattr(self, "_inkling2_conv", None)
+            if conv is not None:
+                child._inkling2_conv = conv.fork(length)
         return child
 
     def truncate(self, length):
+        evicted = dict(self._evicted) if length > 0 else {}
         child = self.fork(length)
         self.close()
         self.tables, self.lengths = child.tables, child.lengths
+        self._evicted = evicted
+        conv = getattr(child, "_inkling2_conv", None)
+        if conv is not None:
+            self._inkling2_conv = conv
+        else:
+            self.__dict__.pop("_inkling2_conv", None)
 
     def close(self):
         for layer, pages in self.tables.items():
@@ -126,3 +148,8 @@ class PagedKVCache:
                 self.pool.release(layer, page)
         self.tables.clear()
         self.lengths.clear()
+        self._evicted.clear()
+        conv = getattr(self, "_inkling2_conv", None)
+        if conv is not None:
+            conv.close()
+            self.__dict__.pop("_inkling2_conv", None)

@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from ...config import EngineConfig
 from ...layers.variants import configure_layers
+from ...models.registry import get_model_spec, resolve_model_class
 from ..parallelism.runtime import (
     BackendDevice,
     MLX_DEVICE,
@@ -66,22 +67,23 @@ def preferred_torch_dtype(device: torch.device, config=None):
 
 
 def load_model(checkpoint, config, device, engine):
-    if engine.parallelism == "expert" and config.model_type != "qwen3_moe":
+    spec = get_model_spec(config.model_type)
+    if engine.parallelism == "expert" and not spec.supports_expert_parallel:
         raise ValueError("expert parallelism requires a MoE checkpoint, such as Qwen3 MoE")
-    if config.model_type == "qwen3":
-        from ...models.qwen3 import Qwen3ForCausalLM as model_class
-    elif config.model_type == "qwen3_moe":
-        from ...models.qwen3_moe import Qwen3MoEForCausalLM as model_class
+    if engine.mlp != "separate" and spec.requires_separate_mlp:
+        raise ValueError(f"{spec.family} requires the separate MLP selection")
+    if engine.residual_norm == "fused" and not spec.supports_fused_residual_norm:
+        raise ValueError(f"{spec.family} requires separate residual normalization")
+    if engine.attention == "flash-graph" and not spec.supports_flash_graph:
+        raise ValueError(f"{spec.family} does not support flash-graph")
 
-        if engine.mlp != "separate":
-            raise ValueError("Qwen3 MoE requires the separate MLP selection")
-    elif config.model_type == "llama":
-        from ...models.llama3 import LlamaForCausalLM as model_class
-    else:
-        raise ValueError(f"unsupported model type: {config.model_type}")
-
+    model_class = resolve_model_class(config.model_type)
     qkv_projection = engine.qkv_projection
-    if qkv_projection == "tensor_parallel":
+    if not spec.supports_packed_qkv:
+        if qkv_projection == "tensor_parallel":
+            raise ValueError(f"{spec.family} does not support tensor_parallel QKV projection")
+        qkv_projection = "separate"
+    elif qkv_projection == "tensor_parallel":
         qkv_projection = "packed"
     model = model_class.from_pretrained(
         checkpoint,
@@ -94,18 +96,18 @@ def load_model(checkpoint, config, device, engine):
         from ...models.qwen3_moe import shard_experts
 
         shard_experts(model)
-    quantized = engine.compression.weight_quantization == "int8"
-    if quantized:
+    quant_mode = engine.compression.weight_quantization
+    if quant_mode is not None:
         from ..compression.weights import quantize_model
 
-        quantize_model(model)
+        quantize_model(model, mode=quant_mode)
     if engine.parallelism == "pipeline":
         from ..parallelism.pipeline import place_pipeline
 
         model = place_pipeline(model, device)
     else:
         model = model.to(device)
-    if not quantized and config.tie_word_embeddings and engine.embedding == engine.lm_head:
+    if quant_mode is None and config.tie_word_embeddings and engine.embedding == engine.lm_head:
         model.lm_head.weight = model.model.embed_tokens.weight
     return model.eval()
 

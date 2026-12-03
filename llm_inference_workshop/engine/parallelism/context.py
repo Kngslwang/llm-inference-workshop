@@ -19,6 +19,9 @@ class ContextKVCache(ContiguousKVCache):
     def get_seq_length(self, layer_idx=0):
         return self.lengths.get(layer_idx, 0)
 
+    def get_logical_length(self, layer_idx=0):
+        return self.get_seq_length(layer_idx)
+
     def update(self, key, value, layer_idx):
         start = self.get_seq_length(layer_idx)
         offset = (self.rank - start) % self.world
@@ -55,14 +58,17 @@ class ContextKVCache(ContiguousKVCache):
 
 
 def context_attention(query, key, value, *, layer_idx, cache, cache_position,
-                      attention_mask, scale, metadata):
+                      attention_mask, scale, metadata,
+                      sliding_window=None, softcap=None):
     start = cache.get_seq_length(layer_idx)
     key, value = cache.update(key, value, layer_idx)
-    softmax = OnlineSoftmax(query, key.size(1), scale)
+    softmax = OnlineSoftmax(query, key.size(1), scale, softcap=softcap)
     if key.size(-2):
         slots = cache.rank + torch.arange(key.size(-2), device=query.device) * cache.world
         query_slots = torch.arange(start, start + query.size(-2), device=query.device)
         allowed = slots <= query_slots[:, None]
+        if sliding_window is not None:
+            allowed = allowed & ((query_slots[:, None] - slots) < sliding_window)
         if attention_mask is not None:
             allowed = allowed & attention_mask.index_select(1, slots)[:, None, None, None, :].bool()
         softmax.add(key, value, allowed)

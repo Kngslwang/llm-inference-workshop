@@ -2,6 +2,8 @@
 
 from transformers import AutoTokenizer
 
+from ..models.registry import MODEL_REGISTRY
+
 
 def load_tokenizer(model_id):
     try:
@@ -23,7 +25,8 @@ def load_tokenizer(model_id):
 def encode_chat_prompt(tokenizer, prompt, model_type):
     if not tokenizer.chat_template:
         return tokenizer(prompt, return_tensors="pt").input_ids
-    options = {"enable_thinking": False} if model_type in ("qwen3", "qwen3_moe") else {}
+    spec = MODEL_REGISTRY.get(model_type)
+    options = dict(spec.chat_template_kwargs) if spec is not None else {}
     # Transformers chat-template API. Nano-vLLM's example uses the same one-turn call.
     # https://huggingface.co/docs/transformers/v4.51.3/chat_templating
     text = tokenizer.apply_chat_template(

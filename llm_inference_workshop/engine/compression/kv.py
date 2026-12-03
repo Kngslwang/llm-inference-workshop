@@ -83,13 +83,21 @@ class QuantizedKVCache(ContiguousKVCache):
                 layer: tuple(part[..., :length, :] for part in pieces)
                 for layer, pieces in self._layers.items()
             }
+            conv = getattr(self, "_inkling2_conv", None)
+            if conv is not None:
+                conv.truncate(length)
 
     def fork(self, length):
         child = QuantizedKVCache()
         child._layers = dict(self._layers)
+        if length > 0 and self._evicted and all(p[0].size(-2) == length for p in self._layers.values()):
+            child._evicted = dict(self._evicted)
         child.truncate(length)
         if length > 0:
             shared = set(child._layers.keys())
             self._shared.update(shared)
             child._shared.update(shared)
+            conv = getattr(self, "_inkling2_conv", None)
+            if conv is not None:
+                child._inkling2_conv = conv.fork(length)
         return child

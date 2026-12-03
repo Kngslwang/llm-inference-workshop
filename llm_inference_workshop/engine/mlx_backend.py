@@ -16,9 +16,8 @@ from .prefix.reuse import HashPrefixCache, NoPrefixCache, RadixPrefixCache
 from .scheduler.batching import BatchScheduler
 from ..models.checkpoint import resolve_checkpoint
 from ..models.config import ModelConfig
+from ..models.registry import SUPPORTED_MLX_MODEL_TYPES
 from ..utils.tokenizer import load_tokenizer
-
-SUPPORTED_MLX_MODEL_TYPES = ("qwen3", "llama")
 SUPPORTED_MLX_SCHEDULERS = ("static", "continuous", "cache-aware")
 SUPPORTED_MLX_PREFIXES = ("none", "apc", "radix")
 SUPPORTED_MLX_ATTENTIONS = ("standard", "sdpa")
@@ -57,7 +56,7 @@ def validate_mlx_options(options, *, model_type: Optional[str] = None) -> None:
     if decoding != "normal":
         raise ValueError("MLX supports normal greedy decoding only")
     if quant.weight_quantization is not None or quant.kv_cache_quantization is not None:
-        raise ValueError("MLX does not support int8 weight or KV compression")
+        raise ValueError("MLX does not support runtime weight or KV compression")
     if options.input_layout not in SUPPORTED_MLX_INPUT_LAYOUTS:
         raise ValueError(f"MLX does not support input_layout={options.input_layout}")
     if options.embedding != "dense":
@@ -99,6 +98,9 @@ class MLXKVCache:
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         return self._lengths.get(layer_idx, 0)
+
+    def get_logical_length(self, layer_idx: int = 0) -> int:
+        return self.get_seq_length(layer_idx)
 
     def update(self, key, value, layer_idx: int):
         import mlx.core as mx
@@ -190,8 +192,9 @@ class MLXRoPE:
         self.theta = float(config.rope_theta)
         self.scaling = config.rope_scaling or {}
         self.rope_type = self.scaling.get("rope_type", self.scaling.get("type", "default"))
-        if self.rope_type not in {"default", "llama3"}:
+        if self.rope_type not in {"default", "llama3", "linear"}:
             raise ValueError(f"Unsupported RoPE type: {self.rope_type}")
+        self.rope_scale = 1.0 / float(self.scaling["factor"]) if self.rope_type == "linear" else 1.0
         self.frequencies = None
         if self.rope_type == "llama3":
             pair_indices = mx.arange(0, self.head_dim, 2, dtype=mx.float32)
@@ -206,9 +209,9 @@ class MLXRoPE:
     def __call__(self, tensor, offset: int):
         import mlx.core as mx
 
-        if self.rope_type == "default":
+        if self.rope_type in ("default", "linear"):
             return mx.fast.rope(
-                tensor, self.head_dim, traditional=False, base=self.theta, scale=1.0, offset=offset,
+                tensor, self.head_dim, traditional=False, base=self.theta, scale=self.rope_scale, offset=offset,
             )
         seq_len = int(tensor.shape[-2])
         positions = mx.arange(offset, offset + seq_len, dtype=mx.float32)[:, None]
@@ -271,16 +274,27 @@ class MLXAttention:
         self.packed_qkv = packed_qkv
         self.query_width = self.num_heads * self.head_dim
         self.kv_width = self.num_kv_heads * self.head_dim
+        is_qwen2 = config.model_type == "qwen2"
+        is_mistral = config.model_type == "mistral"
+        qkv_bias = True if is_qwen2 else bool(config.attention_bias)
+        o_proj_bias = False if is_qwen2 else bool(config.attention_bias)
+        self.sliding_window = None
+        if is_mistral:
+            self.sliding_window = config.sliding_window
+        elif is_qwen2 and config.use_sliding_window and config.sliding_window is not None:
+            min_layer = 0 if config.max_window_layers is None else config.max_window_layers
+            if layer_idx >= min_layer:
+                self.sliding_window = config.sliding_window
         if packed_qkv:
             self.qkv_proj = MLXLinear(
                 config.hidden_size, self.query_width + 2 * self.kv_width,
-                bias=config.attention_bias, dtype=dtype,
+                bias=qkv_bias, dtype=dtype,
             )
         else:
-            self.q_proj = MLXLinear(config.hidden_size, self.query_width, bias=config.attention_bias, dtype=dtype)
-            self.k_proj = MLXLinear(config.hidden_size, self.kv_width, bias=config.attention_bias, dtype=dtype)
-            self.v_proj = MLXLinear(config.hidden_size, self.kv_width, bias=config.attention_bias, dtype=dtype)
-        self.o_proj = MLXLinear(self.query_width, config.hidden_size, bias=config.attention_bias, dtype=dtype)
+            self.q_proj = MLXLinear(config.hidden_size, self.query_width, bias=qkv_bias, dtype=dtype)
+            self.k_proj = MLXLinear(config.hidden_size, self.kv_width, bias=qkv_bias, dtype=dtype)
+            self.v_proj = MLXLinear(config.hidden_size, self.kv_width, bias=qkv_bias, dtype=dtype)
+        self.o_proj = MLXLinear(self.query_width, config.hidden_size, bias=o_proj_bias, dtype=dtype)
         self.q_norm = MLXRMSNorm(self.head_dim, config.rms_norm_eps, dtype) if normalize_qk else None
         self.k_norm = MLXRMSNorm(self.head_dim, config.rms_norm_eps, dtype) if normalize_qk else None
 
@@ -583,6 +597,8 @@ class MLXInferenceEngine:
         checkpoint = Path(checkpoint) if checkpoint is not None else resolve_checkpoint(options.model_id)
         config = config if config is not None else ModelConfig.from_directory(checkpoint)
         validate_mlx_options(options, model_type=config.model_type)
+        if config.quantization_config:
+            raise ValueError("MLX backend requires unquantized SafeTensors checkpoints")
         if config.model_type == "qwen3" and config.use_sliding_window and config.sliding_window is not None:
             raise ValueError("LLM Inference Workshop Qwen3 currently supports full causal attention")
 
@@ -740,12 +756,20 @@ class MLXInferenceEngine:
                 v_parts = mx.split(v, splits, axis=2)
 
             attn_parts = []
+            window = layer.self_attn.sliding_window
             for q_i, k_i, v_i, cache, seq_len in zip(q_parts, k_parts, v_parts, caches, lengths):
                 offset = cache.get_seq_length(layer_idx)
                 q_i = self.model.rotary_emb(q_i, offset)
                 k_i = self.model.rotary_emb(k_i, offset)
                 k_all, v_all = cache.update(k_i, v_i, layer_idx)
-                mask = "causal" if seq_len > 1 else None
+                if window is None:
+                    mask = "causal" if seq_len > 1 else None
+                else:
+                    total_len = int(k_all.shape[-2])
+                    past = total_len - seq_len
+                    q_slots = mx.arange(past, total_len)[:, None]
+                    k_slots = mx.arange(total_len)[None, :]
+                    mask = (k_slots <= q_slots) & ((q_slots - k_slots) < window)
                 attn_i = mx.fast.scaled_dot_product_attention(
                     q_i, k_all, v_all, scale=layer.self_attn.scale, mask=mask,
                 )
