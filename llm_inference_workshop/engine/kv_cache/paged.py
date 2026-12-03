@@ -2,10 +2,12 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 
 from ..compression.kv import dequantize, quantize
+from .contiguous import validate_keep_indices
 
 
 @dataclass(eq=False)
@@ -176,6 +178,37 @@ class PagedKVCache:
         self.truncate(base_len)
         for layer_idx, (kept_k, kept_v) in kept_by_layer.items():
             self.append(kept_k, kept_v, layer_idx)
+
+    def get_keys(self, layer_idx: int, *, dtype: Optional[torch.dtype] = None):
+        if self.get_seq_length(layer_idx) == 0:
+            return None
+        target_dtype = dtype or self._dtype or torch.float32
+        keys = [k for k, _ in self.blocks(layer_idx, target_dtype)]
+        return torch.cat(keys, dim=-2)
+
+    def keep_indices(self, layer_idx: int, indices) -> int:
+        """Compact ``layer_idx`` pages down to ``indices`` (CoW-safe) and record eviction."""
+        stored = self.get_seq_length(layer_idx)
+        kept_idx = validate_keep_indices(indices, stored)
+        if stored == 0 or kept_idx == list(range(stored)):
+            return 0
+        dropped = stored - len(kept_idx)
+        dtype = self._dtype or torch.float32
+        kept_k = kept_v = None
+        if kept_idx:
+            keys, values = zip(*self.blocks(layer_idx, dtype))
+            full_k = torch.cat(keys, dim=-2)
+            full_v = torch.cat(values, dim=-2)
+            gather = torch.tensor(kept_idx, device=full_k.device, dtype=torch.long)
+            kept_k = full_k.index_select(-2, gather)
+            kept_v = full_v.index_select(-2, gather)
+        for page in self.tables.pop(layer_idx, ()):
+            self.pool.release(layer_idx, page)
+        self.lengths.pop(layer_idx, None)
+        if kept_idx:
+            self.append(kept_k, kept_v, layer_idx)
+        self.record_eviction(layer_idx, dropped)
+        return dropped
 
     def close(self):
         for layer, pages in self.tables.items():

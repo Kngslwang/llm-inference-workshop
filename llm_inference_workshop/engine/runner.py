@@ -12,7 +12,9 @@ from .attention.flash import flash_attention
 from .attention.online import paged_attention
 from .attention.sdpa import sdpa_attention
 from .attention.standard import standard_attention
+from .compression import PrefillCompressionStrategy
 from .compression.kv import QuantizedKVCache
+from .compression.prefill import PrefillCompressionContext, SinkWindowCompressor
 from .decoding import DecodingStrategy
 from .decoding.cuda_graph import GraphDecoder, load_flash_kv
 from .decoding.greedy import load_model, resolve_target_device, validate_token_budget
@@ -60,6 +62,7 @@ class Request:
     accepted_tokens: int = 0
     decode_steps: int = 0
     last_hidden: Optional[torch.Tensor] = None
+    prefill_kv_retained_ratio: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ class GenerationEvent:
     draft_tokens: int = 0
     accepted_tokens: int = 0
     decode_steps: int = 0
+    kv_retained_ratio: Optional[float] = None
 
 
 class InferenceEngine:
@@ -85,10 +89,15 @@ class InferenceEngine:
         if options.max_sequence_tokens is not None and options.max_sequence_tokens > model.config.max_position_embeddings:
             raise ValueError("max_sequence_tokens exceeds the checkpoint context length")
         self.decoding = DecodingStrategy(options.decoding)
+        self.prefill_compression = PrefillCompressionStrategy(options.compression.prefill_compression or "none")
         if self.decoding is not DecodingStrategy.NORMAL and getattr(model.config, "model_type", "") in (
             "inkling2_loop", "inkling2_loop_text"
         ):
             raise ValueError("speculative decoding does not support Inkling-2-Loop models")
+        if self.prefill_compression is not PrefillCompressionStrategy.NONE and getattr(model.config, "model_type", "") in (
+            "inkling2_loop", "inkling2_loop_text"
+        ):
+            raise ValueError("prefill compression does not support Inkling-2-Loop models")
         self.distributed = self.requires_distributed(options)
         self.ids = count()
         paged = options.kv_cache == KVCacheAllocation.PAGED
@@ -217,6 +226,7 @@ class InferenceEngine:
         PrefixStrategy(options.prefix)
         if quant.weight_quantization not in (None, "int8", "int4", "fp8") or quant.kv_cache_quantization not in (None, "int8"):
             raise ValueError("compression supports none, int8, int4, and fp8 weights, and none or int8 KV")
+        prefill_comp = PrefillCompressionStrategy(quant.prefill_compression or "none")
         if attention in (AttentionBackend.FLASH, AttentionBackend.FLASH_GRAPH) and device_type != "cuda":
             raise ValueError("FlashAttention requires a CUDA device")
         if attention is AttentionBackend.PAGED and options.kv_cache != KVCacheAllocation.PAGED:
@@ -252,6 +262,13 @@ class InferenceEngine:
         if quant.weight_quantization and (shard or parallel in (ParallelismStrategy.TENSOR, ParallelismStrategy.EXPERT)
                                           or options.mlp != "separate"):
             raise ValueError("quantized weights require unsharded layers and a separate gate/up MLP")
+        if prefill_comp is not PrefillCompressionStrategy.NONE:
+            if attention is AttentionBackend.FLASH_GRAPH:
+                raise ValueError("flash-graph does not support prefill compression")
+            if parallel is not ParallelismStrategy.SINGLE_GPU or world != 1 or shard:
+                raise ValueError("prefill compression requires single-device unsharded layers")
+            if options.prefix != PrefixStrategy.NONE:
+                raise ValueError("prefill compression requires prefix=none")
         decoding = DecodingStrategy(options.decoding)
         if decoding is DecodingStrategy.DFLASH:
             raise ValueError("decoding=dflash is not supported")
@@ -373,6 +390,7 @@ class InferenceEngine:
             if req.prefilled < len(req.prompt):
                 continue
             if consumed:
+                req.prefill_kv_retained_ratio = self._compute_kv_retained_ratio(req.cache)
                 self.prefix.remember(req.prompt, req.cache)
             stopped = not req.ignore_eos and token in self.stop_ids
             if not stopped:
@@ -381,6 +399,7 @@ class InferenceEngine:
             events.append(GenerationEvent(
                 req.id, None if stopped else token, finished, req.reused,
                 decode_steps=1 if consumed == 0 else 0,
+                kv_retained_ratio=req.prefill_kv_retained_ratio if consumed > 0 else None,
             ))
             if finished:
                 self.cancel(req.id)
@@ -405,13 +424,15 @@ class InferenceEngine:
                     continue
                 if hidden_rows is not None:
                     req.last_hidden = hidden_rows[idx:idx + 1]
+                req.prefill_kv_retained_ratio = self._compute_kv_retained_ratio(req.cache)
                 self.prefix.remember(req.prompt, req.cache)
                 stopped = not req.ignore_eos and token in self.stop_ids
                 if not stopped:
                     req.output.append(token)
                 finished = stopped or len(req.output) == req.limit
                 events.append(GenerationEvent(
-                    req.id, None if stopped else token, finished, req.reused, decode_steps=0,
+                    req.id, None if stopped else token, finished, req.reused,
+                    decode_steps=0, kv_retained_ratio=req.prefill_kv_retained_ratio,
                 ))
                 if finished:
                     self.cancel(req.id)
@@ -494,7 +515,51 @@ class InferenceEngine:
                 break
         return events
 
-    def _forward_tasks(self, tasks, *, return_hidden_states=False):
+    def _make_prefill_context(self, req):
+        if self.prefill_compression is PrefillCompressionStrategy.NONE:
+            return None
+        prune_after_layer = min(self.options.fastv_layer - 1, max(0, self.model.config.num_hidden_layers - 2))
+        return PrefillCompressionContext(
+            strategy=self.prefill_compression,
+            sink_tokens=self.options.prefill_sink_tokens,
+            window_tokens=self.options.prefill_window_tokens,
+            keep_ratio=self.options.prefill_keep_ratio,
+            prune_after_layer=prune_after_layer,
+            is_first_chunk=(req.prefilled == 0),
+        )
+
+    def _compute_kv_retained_ratio(self, cache):
+        if self.prefill_compression is PrefillCompressionStrategy.NONE or cache is None:
+            return None
+        num_layers = self.model.config.num_hidden_layers
+        physical = sum(cache.get_seq_length(layer_idx) for layer_idx in range(num_layers))
+        logical = sum(_logical_seq_length(cache, layer_idx) for layer_idx in range(num_layers))
+        return (physical / logical) if logical > 0 else 1.0
+
+    def _run_compressed_prefill_chunk(self, req, tokens, *, return_hidden_states=False):
+        ctx = self._make_prefill_context(req)
+        hidden_kw = {"return_hidden_states": True} if return_hidden_states else {}
+        result = self.model(
+            tokens[None],
+            past_key_values=req.cache,
+            use_cache=True,
+            logits_to_keep=1,
+            attention_kernel=self.attention,
+            attention_metadata=ctx,
+            **hidden_kw,
+        )
+        if self.prefill_compression is PrefillCompressionStrategy.SINK_WINDOW:
+            SinkWindowCompressor.compress_cache(
+                req.cache,
+                self.model.config.num_hidden_layers,
+                sink_tokens=self.options.prefill_sink_tokens,
+                window_tokens=self.options.prefill_window_tokens,
+            )
+        chosen = result.logits[:, 0].argmax(-1)
+        hidden = result.last_hidden_state[:, 0:1, :] if return_hidden_states else None
+        return chosen, hidden
+
+    def _forward_tasks_batch(self, tasks, *, return_hidden_states=False):
         hidden_kw = {"return_hidden_states": True} if return_hidden_states else {}
         if len(tasks) == 1 and self.options.input_layout == "dense":
             req, tokens, _ = tasks[0]
@@ -515,6 +580,38 @@ class InferenceEngine:
         chosen = result.logits[:, 0].argmax(-1)
         if return_hidden_states:
             return chosen, result.last_hidden_state[:, 0:1, :]
+        return chosen
+
+    def _forward_tasks(self, tasks, *, return_hidden_states=False):
+        if self.prefill_compression is PrefillCompressionStrategy.NONE or not any(c > 0 for _, _, c in tasks):
+            return self._forward_tasks_batch(tasks, return_hidden_states=return_hidden_states)
+
+        decode_items = [(idx, task) for idx, task in enumerate(tasks) if task[2] == 0]
+        prefill_items = [(idx, task) for idx, task in enumerate(tasks) if task[2] > 0]
+        chosen_slots = [None] * len(tasks)
+        hidden_slots = [None] * len(tasks) if return_hidden_states else None
+
+        if decode_items:
+            dec_out = self._forward_tasks_batch(
+                [task for _, task in decode_items], return_hidden_states=return_hidden_states,
+            )
+            dec_chosen, dec_hidden = dec_out if return_hidden_states else (dec_out, None)
+            for pos, (idx, _) in enumerate(decode_items):
+                chosen_slots[idx] = dec_chosen[pos:pos + 1]
+                if hidden_slots is not None:
+                    hidden_slots[idx] = dec_hidden[pos:pos + 1]
+
+        for idx, (req, tokens, _) in prefill_items:
+            p_chosen, p_hidden = self._run_compressed_prefill_chunk(
+                req, tokens, return_hidden_states=return_hidden_states,
+            )
+            chosen_slots[idx] = p_chosen
+            if hidden_slots is not None:
+                hidden_slots[idx] = p_hidden
+
+        chosen = torch.cat(chosen_slots, dim=0)
+        if return_hidden_states:
+            return chosen, torch.cat(hidden_slots, dim=0)
         return chosen
 
     def generate(self, prompts, max_new_tokens):

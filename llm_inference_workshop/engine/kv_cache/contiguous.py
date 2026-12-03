@@ -1,7 +1,20 @@
 """Per-request dense KV storage with capacity-doubling buffer reuse."""
 
+from typing import Optional
+
 import torch
 from torch import Tensor
+
+
+def validate_keep_indices(indices, stored: int) -> list[int]:
+    kept_idx = indices.tolist() if isinstance(indices, Tensor) else [int(i) for i in indices]
+    if stored == 0:
+        if kept_idx:
+            raise ValueError("cannot keep indices on an empty cache layer")
+        return kept_idx
+    if any(i < 0 or i >= stored for i in kept_idx) or any(a >= b for a, b in zip(kept_idx, kept_idx[1:])):
+        raise ValueError("keep_indices must be strictly increasing integers within cached length")
+    return kept_idx
 
 
 class ContiguousKVCache:
@@ -131,6 +144,53 @@ class ContiguousKVCache:
             buf_k[..., base_len:end, :].copy_(kept_k)
             buf_v[..., base_len:end, :].copy_(kept_v)
             self._layers[layer_idx] = (buf_k[..., :end, :], buf_v[..., :end, :])
+
+    def get_keys(self, layer_idx: int, *, dtype: Optional[torch.dtype] = None) -> Optional[Tensor]:
+        pair = self._layers.get(layer_idx)
+        if pair is None:
+            return None
+        key = pair[0]
+        return key if dtype is None else key.to(dtype)
+
+    def keep_indices(self, layer_idx: int, indices) -> int:
+        """Retain only ``indices`` at ``layer_idx`` (CoW-safe) and record evicted count."""
+        stored = self.get_seq_length(layer_idx)
+        kept_idx = validate_keep_indices(indices, stored)
+        if stored == 0 or kept_idx == list(range(stored)):
+            return 0
+        dropped = stored - len(kept_idx)
+        if not kept_idx:
+            self._layers.pop(layer_idx, None)
+            self._buffers.pop(layer_idx, None)
+            self._shared.discard(layer_idx)
+            self.record_eviction(layer_idx, dropped)
+            return dropped
+        k, v = self._layers[layer_idx]
+        gather = torch.tensor(kept_idx, device=k.device, dtype=torch.long)
+        kept_k = k.index_select(-2, gather)
+        kept_v = v.index_select(-2, gather)
+        end = kept_k.size(-2)
+        buf = self._buffers.get(layer_idx)
+        can_reuse = (
+            layer_idx not in self._shared
+            and buf is not None
+            and k.untyped_storage().data_ptr() == buf[0].untyped_storage().data_ptr()
+            and v.untyped_storage().data_ptr() == buf[1].untyped_storage().data_ptr()
+            and end <= buf[0].size(-2)
+        )
+        if can_reuse:
+            buf_k, buf_v = buf
+        else:
+            cap = max(end, 64)
+            buf_k = torch.empty((*k.shape[:-2], cap, k.size(-1)), dtype=k.dtype, device=k.device)
+            buf_v = torch.empty((*v.shape[:-2], cap, v.size(-1)), dtype=v.dtype, device=v.device)
+            self._buffers[layer_idx] = (buf_k, buf_v)
+            self._shared.discard(layer_idx)
+        buf_k[..., :end, :].copy_(kept_k)
+        buf_v[..., :end, :].copy_(kept_v)
+        self._layers[layer_idx] = (buf_k[..., :end, :], buf_v[..., :end, :])
+        self.record_eviction(layer_idx, dropped)
+        return dropped
 
     def fork(self, length: int):
         child = ContiguousKVCache()

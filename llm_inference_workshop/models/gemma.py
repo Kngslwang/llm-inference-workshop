@@ -6,6 +6,7 @@ import torch
 
 from ..engine.attention import QKVProjection
 from ..engine.attention.standard import AttentionKernel, standard_attention
+from ..engine.compression.prefill import maybe_prune_decoder_state
 from ..engine.kv_cache.contiguous import ContiguousKVCache
 from ..layers.transformer import DecoderLayer, GatedMLP, GroupedQueryAttention, RMSNorm, RotaryEmbedding
 from ._decoder import DecoderForCausalLM, DecoderModel, DecoderOutput, _logical_seq_length
@@ -118,6 +119,22 @@ class _GemmaBaseModel(DecoderModel):
                 if pos[0].device != hidden.device:
                     pos = tuple(self.pipeline_transfer(embedding, hidden.device) for embedding in pos)
             hidden = layer(hidden, pos, **attention_kwargs)
+            (
+                hidden,
+                _,
+                attention_kwargs["cache_position"],
+                attention_kwargs["attention_mask"],
+                (pos_global, pos_local),
+            ) = maybe_prune_decoder_state(
+                attention_metadata,
+                index,
+                hidden,
+                None,
+                attention_kwargs["cache_position"],
+                attention_kwargs["attention_mask"],
+                pos_global,
+                pos_local,
+            )
         hidden = self.norm(hidden)
         return DecoderOutput(last_hidden_state=hidden, past_key_values=cache)
 

@@ -57,6 +57,8 @@ def validate_mlx_options(options, *, model_type: Optional[str] = None) -> None:
         raise ValueError("MLX supports normal greedy decoding only")
     if quant.weight_quantization is not None or quant.kv_cache_quantization is not None:
         raise ValueError("MLX does not support runtime weight or KV compression")
+    if quant.prefill_compression is not None:
+        raise ValueError("MLX does not support prefill compression")
     if options.input_layout not in SUPPORTED_MLX_INPUT_LAYOUTS:
         raise ValueError(f"MLX does not support input_layout={options.input_layout}")
     if options.embedding != "dense":

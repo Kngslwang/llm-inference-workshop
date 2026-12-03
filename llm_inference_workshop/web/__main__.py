@@ -214,6 +214,15 @@ def main():
     parser.add_argument("--decoding", choices=ENGINE_CHOICES["decoding"], help="Set the initial decoding strategy")
     parser.add_argument("--draft-model", help="Path or Hugging Face ID for a draft, Medusa, or EAGLE checkpoint")
     parser.add_argument("--speculative-tokens", type=int, help="Maximum speculative draft tokens per step")
+    parser.add_argument(
+        "--prefill-compression",
+        choices=ENGINE_CHOICES["prefill_compression"],
+        help="Set the initial prefill KV/token compression strategy",
+    )
+    parser.add_argument("--prefill-sink-tokens", type=int, help="Initial attention sink tokens to preserve")
+    parser.add_argument("--prefill-window-tokens", type=int, help="Recent local window tokens to preserve")
+    parser.add_argument("--prefill-keep-ratio", type=float, help="Target keep ratio in (0, 1] for SnapKV/FastV")
+    parser.add_argument("--fastv-layer", type=int, help="1-based layer depth after which FastV prunes tokens")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     try:
@@ -221,6 +230,12 @@ def main():
             raise ValueError("port must be between 0 and 65535")
         request = read_config(args.config) if args.config else None
         engine = request.engine if request else EngineConfig()
+        compression = engine.compression
+        if args.prefill_compression is not None:
+            compression = replace(
+                compression,
+                prefill_compression=(None if args.prefill_compression == "none" else args.prefill_compression),
+            )
         engine = replace(
             engine,
             model_id=args.model or engine.model_id,
@@ -229,6 +244,19 @@ def main():
             speculative_tokens=(
                 args.speculative_tokens if args.speculative_tokens is not None else engine.speculative_tokens
             ),
+            compression=compression,
+            prefill_sink_tokens=(
+                args.prefill_sink_tokens if args.prefill_sink_tokens is not None else engine.prefill_sink_tokens
+            ),
+            prefill_window_tokens=(
+                args.prefill_window_tokens
+                if args.prefill_window_tokens is not None
+                else engine.prefill_window_tokens
+            ),
+            prefill_keep_ratio=(
+                args.prefill_keep_ratio if args.prefill_keep_ratio is not None else engine.prefill_keep_ratio
+            ),
+            fastv_layer=(args.fastv_layer if args.fastv_layer is not None else engine.fastv_layer),
         )
         from ..engine.decoding import DecodingStrategy
         from ..engine.parallelism.runtime import inference_device, is_primary

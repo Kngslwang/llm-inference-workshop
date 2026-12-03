@@ -266,6 +266,16 @@ class GroupedQueryAttention(nn.Module):
         attended = attention_kernel(
             query, key, value, layer_idx=self.layer_idx, scale=self.scale, **kernel_kwargs, **extra
         )
+        metadata = kernel_kwargs.get("metadata")
+        if hasattr(metadata, "on_attention"):
+            metadata.on_attention(
+                self.layer_idx,
+                query,
+                key,
+                kernel_kwargs.get("cache"),
+                scale=self.scale,
+                softcap=self.attn_logit_softcapping,
+            )
         return self.o_proj(attended.transpose(1, 2).flatten(-2))
 
 

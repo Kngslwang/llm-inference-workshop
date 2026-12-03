@@ -29,7 +29,7 @@ from ..utils.tokenizer import encode_chat_prompt, load_tokenizer
 
 
 SELECTIONS = {**LAYER_CHOICES, **ENGINE_CHOICES}
-QUANTIZATION_FIELDS = ("weight_quantization", "kv_cache_quantization")
+QUANTIZATION_FIELDS = ("weight_quantization", "kv_cache_quantization", "prefill_compression")
 MAX_PROMPT_TOKENS = 2048
 MAX_NEW_TOKENS = 256
 MAX_PROMPTS = 8
@@ -49,6 +49,7 @@ class PromptRun:
     accepted_tokens: int = 0
     decode_steps: int = 0
     decode_emitted_tokens: int = 0
+    kv_retained_ratio: Optional[float] = None
 
 
 class GpuMemory:
@@ -198,6 +199,7 @@ class InferenceService:
                 "max_batch_size", "max_step_tokens", "prefill_chunk_size",
                 "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
                 "speculative_tokens", "ngram_size", "tree_width",
+                "prefill_sink_tokens", "prefill_window_tokens", "prefill_keep_ratio", "fastv_layer",
             )},
             "accepts_token_ids": True,
             "options": SELECTIONS,
@@ -361,6 +363,8 @@ class InferenceService:
                 for event in events:
                     run = runs[event.request_id]
                     run.reused_tokens = event.reused_tokens
+                    if getattr(event, "kv_retained_ratio", None) is not None:
+                        run.kv_retained_ratio = event.kv_retained_ratio
                     run.draft_tokens += getattr(event, "draft_tokens", 0)
                     run.accepted_tokens += getattr(event, "accepted_tokens", 0)
                     run.decode_steps += getattr(event, "decode_steps", 0)
@@ -414,6 +418,7 @@ class InferenceService:
                 metrics["tokens_per_step"] = (
                     (run.decode_emitted_tokens / run.decode_steps) if run.decode_steps > 0 else None
                 )
+                metrics["kv_retained_ratio"] = run.kv_retained_ratio
             texts = [self.tokenizer.decode(run.output, skip_special_tokens=True) for run in ordered]
             metrics = self.batch_metrics(requests, elapsed)
             emit({
@@ -447,6 +452,8 @@ class InferenceService:
         metrics["tokens_per_step"] = (
             (metrics["decode_emitted_tokens"] / metrics["decode_steps"]) if metrics["decode_steps"] > 0 else None
         )
+        kv_ratios = [request["kv_retained_ratio"] for request in requests if request.get("kv_retained_ratio") is not None]
+        metrics["kv_retained_ratio"] = mean(kv_ratios) if kv_ratios else None
         gaps = [gap for request in requests for gap in request["itl_ms"]]
         metrics["itl_ms"] = gaps
         metrics["itl_p99_ms"] = percentile(gaps, 0.99)

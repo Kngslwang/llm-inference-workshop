@@ -9,6 +9,7 @@ const engineFields = {
   graph_scope: ["CUDA graph scope", {decoder: "Decoder forward", greedy: "Decoder + LM head + greedy selection"}],
   weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights", int4: "INT4 weights", fp8: "FP8 weights"}],
   kv_cache_quantization: ["KV compression", {none: "Original precision", int8: "INT8 KV cache"}],
+  prefill_compression: ["Prefill compression", {none: "Original prefill (full KV)", "sink-window": "Sink + window (StreamingLLM)", snapkv: "SnapKV pooling", fastv: "FastV token pruning"}],
   decoding: ["Decoding strategy", {normal: "Normal greedy", ngram: "N-gram lookup", draft: "Draft model", "tree-speculation": "Tree speculation", medusa: "Medusa heads", eagle: "EAGLE draft head"}],
   parallelism: ["Parallelism", {"single-gpu": "Single device", tensor: "Tensor parallel", pipeline: "Pipeline placement", expert: "Expert parallel", context: "Context parallel"}],
 };
@@ -32,6 +33,7 @@ const tutorials = {
   graph_scope: ["cuda-graph-scope", {decoder: "decoder-forward", greedy: "decoder-with-lm-head-and-greedy-selection"}],
   weight_quantization: ["weight-quantization", {none: "original-precision", int8: "int8-weights", int4: "int4-weights", fp8: "fp8-weights"}],
   kv_cache_quantization: ["kv-cache-quantization", {none: "original-precision", int8: "int8-kv-cache"}],
+  prefill_compression: ["prefill-compression", {none: "original-prefill", "sink-window": "sink-window", snapkv: "snapkv", fastv: "fastv"}],
   decoding: ["decoding", {normal: "normal-decoding", ngram: "ngram-speculation", draft: "draft-model-speculation", "tree-speculation": "tree-speculation", medusa: "medusa-heads", eagle: "eagle-draft-head"}],
   parallelism: ["parallelism", {"single-gpu": "single-gpu", tensor: "tensor-parallel", pipeline: "pipeline-parallel", expert: "expert-parallel", context: "context-parallel"}],
   input_layout: ["input-layout", {dense: "dense-tokens", packed: "packed-tokens"}],
@@ -66,6 +68,7 @@ const metrics = [
   ["mean_memory", "Mean memory", "MiB", "Time-weighted device memory allocation sampled every 20 ms, summed across active devices."],
   ["acceptance_rate", "Acceptance rate", "%", "Accepted draft tokens divided by proposed draft tokens during speculative decoding."],
   ["tokens_per_step", "Tokens / step", "tok/step", "Mean emitted tokens per target decode forward step (1.0 in standard greedy decoding)."],
+  ["kv_retained_ratio", "KV retained", "%", "Physical KV cache entries kept after prefill compression divided by logical prompt tokens across layers."],
 ];
 const tailMetrics = [
   ["e2e_ms", "Browser run latency"], ["latency_ms", "Server request latency"], ["ttft_ms", "TTFT"],
@@ -174,7 +177,7 @@ function createPipeline() {
     pipelineRow(["rms_norm", "qkv_projection", "rope"]),
     pipelineRow(["attention"], false),
     pipelineSection("cache", "Attention ↔ KV cache",
-      pipelineRow(["kv_cache", "kv_cache_quantization"], false),
+      pipelineRow(["kv_cache", "kv_cache_quantization", "prefill_compression"], false),
       node("p", {id: "phaseCache", class: "pipeline-phase-note"})),
     pipelineRow(["output_projection", "residual_norm", "mlp"]),
     pipelineRow([["Residual add", "Pass to the next layer"]], false));
@@ -404,6 +407,7 @@ function unsupported(key, value) {
     if (key === "kv_cache" && value === "paged") return "PyTorch only";
     if (key === "weight_quantization" && value !== "none") return "PyTorch only";
     if (key === "kv_cache_quantization" && value === "int8") return "PyTorch only";
+    if (key === "prefill_compression" && value !== "none") return "PyTorch only";
     if (key === "decoding" && value !== "normal") return "PyTorch only";
     if (key === "rms_norm" && value === "compiled") return "PyTorch only";
     if (key === "residual_norm" && value === "fused") return "PyTorch only";
@@ -417,6 +421,9 @@ function unsupported(key, value) {
     return "Launch with --draft-model";
   }
   if (key === "decoding" && value !== "normal" && ["inkling2_loop", "inkling2_loop_text"].includes(server.model_type)) {
+    return "Not supported on Inkling-2-Loop";
+  }
+  if (key === "prefill_compression" && value !== "none" && ["inkling2_loop", "inkling2_loop_text"].includes(server.model_type)) {
     return "Not supported on Inkling-2-Loop";
   }
   if (key === "rope" && value === "cached-qk-fused" && server.qk_norm_compatible === false) return "Requires Q/K RMSNorm";
@@ -457,7 +464,7 @@ function settingsChanged(event) {
   const key = event.target.id;
   const graphSettings = {
     kv_cache: "contiguous", prefix: "none", weight_quantization: "none",
-    kv_cache_quantization: "none", decoding: "normal", parallelism: "single-gpu",
+    kv_cache_quantization: "none", prefill_compression: "none", decoding: "normal", parallelism: "single-gpu",
   };
   if (selects.attention.value === "flash-graph") {
     if (key === "attention") {
@@ -466,6 +473,12 @@ function settingsChanged(event) {
       selects.attention.value = "flash";
     }
   }
+  if (key === "prefill_compression" && selects.prefill_compression.value !== "none") {
+    selects.prefix.value = "none";
+    if (selects.attention.value === "flash-graph") selects.attention.value = "sdpa";
+    if (selects.parallelism.value !== "single-gpu") selects.parallelism.value = "single-gpu";
+  }
+  if (key === "prefix" && selects.prefix.value !== "none") selects.prefill_compression.value = "none";
   if (key === "decoding" && selects.decoding.value !== "normal") {
     if (selects.attention.value === "flash-graph") selects.attention.value = "sdpa";
     if (selects.decoding.value === "tree-speculation" && selects.attention.value === "flash") {
@@ -480,7 +493,10 @@ function settingsChanged(event) {
   if (key === "kv_cache" && selects.kv_cache.value === "contiguous" && selects.attention.value === "paged") {
     selects.attention.value = "standard";
   }
-  if (key === "parallelism" && selects.parallelism.value !== "single-gpu") selects.decoding.value = "normal";
+  if (key === "parallelism" && selects.parallelism.value !== "single-gpu") {
+    selects.decoding.value = "normal";
+    selects.prefill_compression.value = "none";
+  }
   if (key === "parallelism" && selects.parallelism.value === "context") {
     selects.attention.value = "standard";
     selects.kv_cache.value = "contiguous";

@@ -29,8 +29,10 @@ ENGINE_LIMITS = {
     "max_batch_size", "max_step_tokens", "prefill_chunk_size",
     "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
     "speculative_tokens", "ngram_size", "tree_width",
+    "prefill_sink_tokens", "prefill_window_tokens", "fastv_layer",
 }
-COMPRESSION_FIELDS = {"weight_quantization", "kv_cache_quantization"}
+ENGINE_FLOATS = {"prefill_keep_ratio"}
+COMPRESSION_FIELDS = {"weight_quantization", "kv_cache_quantization", "prefill_compression"}
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ def read_config(path: Path) -> GenerationRequest:
         raise ValueError("expected a <llm-inference-workshop> root with settings as child elements")
 
     fields = {"model_id", "draft_model_id", "device", "max_new_tokens", *LAYER_CHOICES,
-              *ENGINE_ENUMS, *ENGINE_LIMITS, *COMPRESSION_FIELDS}
+              *ENGINE_ENUMS, *ENGINE_LIMITS, *ENGINE_FLOATS, *COMPRESSION_FIELDS}
     settings = {}
     for child in root:
         if child.tag not in fields:
@@ -78,6 +80,11 @@ def read_config(path: Path) -> GenerationRequest:
             settings[name] = int(settings[name])
         except ValueError:
             raise ValueError(f"{name} must be an integer") from None
+    for name in ENGINE_FLOATS & settings.keys():
+        try:
+            settings[name] = float(settings[name])
+        except ValueError:
+            raise ValueError(f"{name} must be a number") from None
     compression = {}
     for name in COMPRESSION_FIELDS & settings.keys():
         value = settings.pop(name)
@@ -100,12 +107,27 @@ def main(argv=None) -> int:
     parser.add_argument("--decoding", choices=ENGINE_CHOICES["decoding"], help="Override the XML decoding strategy")
     parser.add_argument("--draft-model", help="Override the draft model or Medusa/EAGLE head checkpoint")
     parser.add_argument("--speculative-tokens", type=int, help="Override speculative draft token horizon")
+    parser.add_argument(
+        "--prefill-compression",
+        choices=ENGINE_CHOICES["prefill_compression"],
+        help="Override the XML prefill KV/token compression strategy",
+    )
+    parser.add_argument("--prefill-sink-tokens", type=int, help="Initial attention sink tokens to preserve")
+    parser.add_argument("--prefill-window-tokens", type=int, help="Recent local window tokens to preserve")
+    parser.add_argument("--prefill-keep-ratio", type=float, help="Target keep ratio in (0, 1] for SnapKV/FastV")
+    parser.add_argument("--fastv-layer", type=int, help="1-based layer depth after which FastV prunes tokens")
     args = parser.parse_args(argv)
 
     if any(not prompt.strip() for prompt in args.prompt):
         parser.error("each --prompt must contain text")
     try:
         request = read_config(args.config)
+        compression = request.engine.compression
+        if args.prefill_compression is not None:
+            compression = replace(
+                compression,
+                prefill_compression=(None if args.prefill_compression == "none" else args.prefill_compression),
+            )
         engine = replace(
             request.engine,
             device=args.device or request.engine.device,
@@ -116,6 +138,23 @@ def main(argv=None) -> int:
             speculative_tokens=(
                 args.speculative_tokens if args.speculative_tokens is not None else request.engine.speculative_tokens
             ),
+            compression=compression,
+            prefill_sink_tokens=(
+                args.prefill_sink_tokens
+                if args.prefill_sink_tokens is not None
+                else request.engine.prefill_sink_tokens
+            ),
+            prefill_window_tokens=(
+                args.prefill_window_tokens
+                if args.prefill_window_tokens is not None
+                else request.engine.prefill_window_tokens
+            ),
+            prefill_keep_ratio=(
+                args.prefill_keep_ratio
+                if args.prefill_keep_ratio is not None
+                else request.engine.prefill_keep_ratio
+            ),
+            fastv_layer=(args.fastv_layer if args.fastv_layer is not None else request.engine.fastv_layer),
         )
     except (OSError, ElementTree.ParseError, ValueError) as error:
         parser.error(f"{args.config}: {error}")

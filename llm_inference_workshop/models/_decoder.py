@@ -8,6 +8,7 @@ from torch import Tensor, nn
 
 from ..engine.attention import QKVProjection
 from ..engine.attention.standard import AttentionKernel, standard_attention
+from ..engine.compression.prefill import maybe_prune_decoder_state
 from ..engine.kv_cache.contiguous import ContiguousKVCache
 from ..layers.transformer import RMSNorm, RotaryEmbedding
 from .config import ModelConfig
@@ -148,6 +149,21 @@ class DecoderModel(DecoderModule):
                 )
             else:
                 hidden = layer(hidden, position_embeddings, **attention_kwargs)
+            (
+                hidden,
+                residual,
+                attention_kwargs["cache_position"],
+                attention_kwargs["attention_mask"],
+                (position_embeddings,),
+            ) = maybe_prune_decoder_state(
+                attention_metadata,
+                index,
+                hidden,
+                residual,
+                attention_kwargs["cache_position"],
+                attention_kwargs["attention_mask"],
+                position_embeddings,
+            )
         if residual is not None:
             hidden, _ = self.norm.add_and_normalize(hidden, residual)
         else:

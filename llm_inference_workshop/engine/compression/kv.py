@@ -1,8 +1,10 @@
 """Symmetric INT8 KV storage with one scale per token and head."""
 
+from typing import Optional
+
 import torch
 
-from ..kv_cache.contiguous import ContiguousKVCache
+from ..kv_cache.contiguous import ContiguousKVCache, validate_keep_indices
 
 
 def quantize(tensor):
@@ -135,6 +137,55 @@ class QuantizedKVCache(ContiguousKVCache):
             for dst, kept in zip(buf_parts, kept_pieces):
                 dst[..., base_len:end, :].copy_(kept)
             self._layers[layer_idx] = tuple(dst[..., :end, :] for dst in buf_parts)
+
+    def get_keys(self, layer_idx: int, *, dtype: Optional[torch.dtype] = None):
+        pieces = self._layers.get(layer_idx)
+        if pieces is None:
+            return None
+        return dequantize(*pieces[:2], dtype or torch.float32)
+
+    def keep_indices(self, layer_idx: int, indices) -> int:
+        """Retain only ``indices`` at ``layer_idx`` across quantized pieces (CoW-safe)."""
+        stored = self.get_seq_length(layer_idx)
+        kept_idx = validate_keep_indices(indices, stored)
+        if stored == 0 or kept_idx == list(range(stored)):
+            return 0
+        dropped = stored - len(kept_idx)
+        if not kept_idx:
+            self._layers.pop(layer_idx, None)
+            self._buffers.pop(layer_idx, None)
+            self._shared.discard(layer_idx)
+            self.record_eviction(layer_idx, dropped)
+            return dropped
+        pieces = self._layers[layer_idx]
+        gather = torch.tensor(kept_idx, device=pieces[0].device, dtype=torch.long)
+        kept_pieces = tuple(part.index_select(-2, gather) for part in pieces)
+        end = kept_pieces[0].size(-2)
+        buf = self._buffers.get(layer_idx)
+        can_reuse = (
+            layer_idx not in self._shared
+            and buf is not None
+            and all(
+                part.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+                for part, b in zip(pieces, buf)
+            )
+            and end <= buf[0].size(-2)
+        )
+        if can_reuse:
+            buf_parts = buf
+        else:
+            cap = max(end, 64)
+            buf_parts = tuple(
+                torch.empty((*part.shape[:-2], cap, part.size(-1)), dtype=part.dtype, device=part.device)
+                for part in pieces
+            )
+            self._buffers[layer_idx] = buf_parts
+            self._shared.discard(layer_idx)
+        for dst, kept in zip(buf_parts, kept_pieces):
+            dst[..., :end, :].copy_(kept)
+        self._layers[layer_idx] = tuple(dst[..., :end, :] for dst in buf_parts)
+        self.record_eviction(layer_idx, dropped)
+        return dropped
 
     def fork(self, length):
         child = QuantizedKVCache()
