@@ -55,7 +55,7 @@ Prompt / Token IDs
   │                                               ▼
   │                                     output_projection ─► residual_norm ─► mlp
   ▼
-[4. Token selection & streaming]   final RMSNorm ─► lm_head ─► greedy argmax ─► EOS / limit check
+[4. Token selection & streaming]   final RMSNorm ─► lm_head ─► decoding (normal | ngram | draft | tree-speculation | medusa | eagle) ─► EOS / limit check
 ```
 
 ## Quick Start & XML Presets
@@ -97,6 +97,7 @@ python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml
 | --- | --- | --- | --- | --- |
 | [`qwen3.xml`](configs/qwen3.xml) | `cuda` | `standard` | `qkv=packed`, dense baseline | Baseline comparison preset |
 | [`qwen3-paged.xml`](configs/qwen3-paged.xml) | `cuda` | `paged` | `scheduler=cache-aware`, `kv_cache=paged`, `prefix=radix` | Paged KV + prefix reuse demo |
+| [`qwen3-speculative-ngram.xml`](configs/qwen3-speculative-ngram.xml) | `auto` | `sdpa` | `decoding=ngram`, `speculative_tokens=4`, `ngram_size=3` | Zero-overhead N-gram speculative preset |
 | [`qwen3-graph.xml`](configs/qwen3-graph.xml) | `cuda` | `flash-graph` | `input_layout=packed`, `rope=cached` | CUDA graph baseline |
 | [`qwen3-graph-separate-qkv.xml`](configs/qwen3-graph-separate-qkv.xml) | `cuda` | `flash-graph` | `qkv=separate`, compiled/fused layers | Separate-QKV graph ablation |
 | [`qwen3-graph-optimized.xml`](configs/qwen3-graph-optimized.xml) | `cuda` | `flash-graph` | `qkv=packed`, `rope=cached-fused`, `rms_norm=compiled`, `residual_norm=fused`, `mlp=packed` | Fastest single-GPU CUDA preset |
@@ -205,7 +206,7 @@ to isolate TorchInductor compilation gains. See
 | Parallelism (`tensor`, `pipeline`, `expert`, `context`) | Yes (`torchrun` / multi-GPU) | `single-gpu` only | `single-gpu` only | `single-gpu` only |
 | Web Memory Telemetry (`Peak` / `Mean MiB`) | Yes (`torch.cuda`) | Yes (sampled `torch.mps`) | Yes (`mx.get_peak_memory`) | Unavailable |
 
-## Tutorials Index (54 Guides Across 19 Topics)
+## Tutorials Index (60 Guides Across 20 Topics)
 
 Every interactive component in the Web Playground links directly to its
 corresponding Markdown guide (served at `/tutorials/<topic>/<guide>.md`):
@@ -219,6 +220,7 @@ corresponding Markdown guide (served at `/tutorials/<topic>/<guide>.md`):
 | **Weight Compression** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) · [INT4 Weights](tutorials/weight-quantization/int4-weights.md) · [FP8 Weights](tutorials/weight-quantization/fp8-weights.md) |
 | **Prefill Phase** | [Chunked Prefill](tutorials/prefill/chunked-prefill.md) · [Standard Attention](tutorials/prefill/standard-attention.md) · [FlashAttention](tutorials/prefill/flash-attention.md) · [Paged Attention](tutorials/prefill/paged-attention.md) |
 | **Decode Phase** | [Greedy Decoding](tutorials/decode/greedy-decoding.md) · [CUDA Graph Decoding](tutorials/decode/cuda-graph-decoding.md) |
+| **Decoding Strategy** | [Normal Greedy](tutorials/decoding/normal-decoding.md) · [N-gram Lookup](tutorials/decoding/ngram-speculation.md) · [Draft Model](tutorials/decoding/draft-model-speculation.md) · [Tree Speculation](tutorials/decoding/tree-speculation.md) · [Medusa Heads](tutorials/decoding/medusa-heads.md) · [EAGLE Draft Head](tutorials/decoding/eagle-draft-head.md) |
 | **Embedding & LM Head** | [Dense Embedding](tutorials/embedding/dense-embedding.md) · [Vocab Parallel Embedding](tutorials/embedding/vocab-parallel-embedding.md) · [Dense LM Head](tutorials/lm-head/dense-lm-head.md) · [Vocab Parallel LM Head](tutorials/lm-head/vocab-parallel-lm-head.md) |
 | **CUDA Graph Scope** | [Decoder Forward](tutorials/cuda-graph-scope/decoder-forward.md) · [Decoder + LM Head + Greedy](tutorials/cuda-graph-scope/decoder-with-lm-head-and-greedy-selection.md) |
 | **RMSNorm & Residual** | [Eager RMSNorm](tutorials/rms-norm/eager-rms-norm.md) · [Compiled RMSNorm](tutorials/rms-norm/compiled-rms-norm.md) · [Separate Add + Norm](tutorials/residual-norm/separate-add-and-norm.md) · [Fused Add + Norm](tutorials/residual-norm/fused-add-and-norm.md) |

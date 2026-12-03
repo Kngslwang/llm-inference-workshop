@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<llm-inference-workshop>
+    <model_id>Qwen/Qwen3-0.6B</model_id>
+    <device>auto</device>
+    <scheduler>continuous</scheduler>
+    <kv_cache>contiguous</kv_cache>
+    <prefix>none</prefix>
+    <attention>sdpa</attention>
+    <decoding>ngram</decoding>
+    <speculative_tokens>4</speculative_tokens>
+    <ngram_size>3</ngram_size>
+    <max_new_tokens>64</max_new_tokens>
+</llm-inference-workshop>
