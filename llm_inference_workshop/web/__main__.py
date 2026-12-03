@@ -36,7 +36,7 @@ TUTORIAL_ROOTS = (
     INSTALL_ROOT / TUTORIAL_DATA,
     Path(sysconfig.get_path("data")) / TUTORIAL_DATA,
 )
-TUTORIAL_MARKDOWN = MarkdownIt("commonmark", {"html": False})
+TUTORIAL_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
 
 
 def tutorial_html(source):
