@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE.md"]
+dependencies = ["markdown-it-py>=3"]
 
 [project.urls]
 Repository = "https://github.com/Kngslwang/llm-inference-workshop"
@@ -28,3 +29,24 @@ include = ["llm_inference_workshop*"]
 
 [tool.setuptools.package-data]
 "llm_inference_workshop.web" = ["static/*"]
+
+[tool.setuptools.data-files]
+"share/llm-inference-workshop/tutorials/attention" = ["tutorials/attention/*.md"]
+"share/llm-inference-workshop/tutorials/cuda-graph-scope" = ["tutorials/cuda-graph-scope/*.md"]
+"share/llm-inference-workshop/tutorials/decode" = ["tutorials/decode/*.md"]
+"share/llm-inference-workshop/tutorials/embedding" = ["tutorials/embedding/*.md"]
+"share/llm-inference-workshop/tutorials/input-layout" = ["tutorials/input-layout/*.md"]
+"share/llm-inference-workshop/tutorials/kv-cache" = ["tutorials/kv-cache/*.md"]
+"share/llm-inference-workshop/tutorials/kv-cache-quantization" = ["tutorials/kv-cache-quantization/*.md"]
+"share/llm-inference-workshop/tutorials/lm-head" = ["tutorials/lm-head/*.md"]
+"share/llm-inference-workshop/tutorials/output-projection" = ["tutorials/output-projection/*.md"]
+"share/llm-inference-workshop/tutorials/parallelism" = ["tutorials/parallelism/*.md"]
+"share/llm-inference-workshop/tutorials/prefill" = ["tutorials/prefill/*.md"]
+"share/llm-inference-workshop/tutorials/prefix-reuse" = ["tutorials/prefix-reuse/*.md"]
+"share/llm-inference-workshop/tutorials/qkv-projection" = ["tutorials/qkv-projection/*.md"]
+"share/llm-inference-workshop/tutorials/residual-norm" = ["tutorials/residual-norm/*.md"]
+"share/llm-inference-workshop/tutorials/rms-norm" = ["tutorials/rms-norm/*.md"]
+"share/llm-inference-workshop/tutorials/rope" = ["tutorials/rope/*.md"]
+"share/llm-inference-workshop/tutorials/scheduler" = ["tutorials/scheduler/*.md"]
+"share/llm-inference-workshop/tutorials/swiglu-mlp" = ["tutorials/swiglu-mlp/*.md"]
+"share/llm-inference-workshop/tutorials/weight-quantization" = ["tutorials/weight-quantization/*.md"]

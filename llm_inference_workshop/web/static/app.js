@@ -23,6 +23,32 @@ const fields = {
   mlp: ["SwiGLU MLP", {separate: "Separate gate + up", packed: "Packed gate + up", tensor_parallel: "Tensor parallel"}],
   lm_head: ["LM head", {dense: "Dense logits", vocab_parallel: "Vocabulary parallel"}],
 };
+const tutorials = {
+  scheduler: ["scheduler", {static: "static-batching", continuous: "continuous-batching", "cache-aware": "cache-aware-batching"}],
+  kv_cache: ["kv-cache", {contiguous: "contiguous-allocation", paged: "paged-allocation"}],
+  prefix: ["prefix-reuse", {none: "no-reuse", apc: "hash-based-apc", radix: "radix-tree"}],
+  attention: ["attention", {standard: "standard-attention", flash: "flash-attention", "flash-graph": "flash-attention-with-cuda-graphs", paged: "paged-attention"}],
+  graph_scope: ["cuda-graph-scope", {decoder: "decoder-forward", greedy: "decoder-with-lm-head-and-greedy-selection"}],
+  weight_quantization: ["weight-quantization", {none: "original-precision", int8: "int8-weights"}],
+  kv_cache_quantization: ["kv-cache-quantization", {none: "original-precision", int8: "int8-kv-cache"}],
+  parallelism: ["parallelism", {"single-gpu": "single-gpu", tensor: "tensor-parallel", pipeline: "pipeline-parallel", expert: "expert-parallel", context: "context-parallel"}],
+  input_layout: ["input-layout", {dense: "dense-tokens", packed: "packed-tokens"}],
+  embedding: ["embedding", {dense: "dense-embedding", vocab_parallel: "vocab-parallel-embedding"}],
+  qkv_projection: ["qkv-projection", {separate: "separate-qkv", packed: "packed-qkv", tensor_parallel: "tensor-parallel-qkv"}],
+  rope: ["rope", {standard: "on-demand-rope", cached: "cached-rope", "cached-fused": "cached-fused-rope", "cached-qk-fused": "cached-fused-qk-norm-and-rope"}],
+  output_projection: ["output-projection", {dense: "dense-linear", row_parallel: "row-parallel-linear"}],
+  rms_norm: ["rms-norm", {eager: "eager-rms-norm", compiled: "compiled-rms-norm"}],
+  residual_norm: ["residual-norm", {separate: "separate-add-and-norm", fused: "fused-add-and-norm"}],
+  mlp: ["swiglu-mlp", {separate: "separate-gate-and-up", packed: "packed-gate-and-up", tensor_parallel: "tensor-parallel-swiglu"}],
+  lm_head: ["lm-head", {dense: "dense-lm-head", vocab_parallel: "vocab-parallel-lm-head"}],
+};
+const phaseTutorials = {
+  prefill: {
+    "chunked-prefill": "Chunked prefill", "standard-attention": "Standard attention",
+    "flash-attention": "FlashAttention", "paged-attention": "Paged attention",
+  },
+  decode: {"greedy-decoding": "Greedy decoding", "cuda-graph-decoding": "CUDA graph decoding"},
+};
 const metrics = [
   ["throughput", "Output throughput", "tok/s", "Generated output tokens per second during server generation, including prefill."],
   ["e2e_ms", "End-to-end latency", "ms", "Browser time from sending the request to receiving the final output and metrics."],
@@ -65,6 +91,20 @@ function node(name, attrs, text) {
   for (const [key, value] of Object.entries(attrs || {})) element.setAttribute(key, value);
   if (text !== undefined) element.textContent = text;
   return element;
+}
+
+function tutorialList(folder, entries, label) {
+  const links = node("ul", {class: "tutorial-links", "aria-label": label});
+  for (const [file, title, choice] of entries) {
+    const item = node("li");
+    const link = node("a", {
+      href: "/tutorials/" + folder + "/" + file + ".md", target: "_blank", rel: "noopener",
+    }, title);
+    if (choice !== undefined) link.dataset.choice = choice;
+    item.append(link);
+    links.append(item);
+  }
+  return links;
 }
 
 function pipelineRow(steps, connected = true) {
@@ -124,6 +164,7 @@ function createPipeline() {
   const model = pipelineSection("model", "Model execution",
     phases,
     node("p", {id: "phaseInput", class: "pipeline-phase-note", "aria-live": "polite"}),
+    node("div", {id: "phaseTutorials"}),
     pipelineRow(["embedding", "graph_scope"], false),
     node("h4", {}, "Transformer block · repeated per layer"),
     pipelineRow(["rms_norm", "qkv_projection", "rope"]),
@@ -144,6 +185,7 @@ function createPipeline() {
 
 const editor = node("div", {id: "componentEditor", class: "component-editor"});
 const editorNote = node("p", {id: "editorNote", class: "pipeline-phase-note", role: "status"});
+const editorTutorials = node("div", {class: "editor-tutorials"});
 const closeEditor = node("button", {
   type: "button", class: "text-button", "aria-label": "Close component settings",
 }, "Close");
@@ -157,7 +199,13 @@ function openComponent(key) {
   activeComponent = key;
   const {button, row} = pipelineComponents[key];
   const select = selects[key];
-  editor.replaceChildren(componentControls[key], closeEditor, editorNote);
+  const [folder, files] = tutorials[key];
+  const [label, names] = fields[key];
+  editorTutorials.replaceChildren(
+    node("p", {class: "tutorial-label"}, "Tutorials"),
+    tutorialList(folder, server.options[key].map((value) => [files[value], names[value], value]), label + " tutorials"),
+  );
+  editor.replaceChildren(componentControls[key], closeEditor, editorNote, editorTutorials);
   row.append(editor);
   button.setAttribute("aria-expanded", "true");
   button.setAttribute("aria-controls", editor.id);
@@ -189,6 +237,10 @@ function updateEditorNote() {
   editorNote.textContent = explanation;
   editorNote.hidden = !explanation;
   select.setAttribute("aria-describedby", editorNote.id);
+  for (const link of editorTutorials.querySelectorAll("a")) {
+    if (link.dataset.choice === select.value) link.setAttribute("aria-current", "true");
+    else link.removeAttribute("aria-current");
+  }
 }
 
 function updatePipeline() {
@@ -212,6 +264,15 @@ function updatePipeline() {
   byId("phaseOutput").textContent = prefill
     ? "↓ Emit the first token after the final prompt chunk, then begin decode."
     : "↺ Emit a token and repeat decode until EOS or the token limit.";
+  const phaseLinks = byId("phaseTutorials");
+  if (phaseLinks.dataset.renderedPhase !== phase) {
+    const label = prefill ? "Prefill tutorials" : "Decode tutorials";
+    phaseLinks.dataset.renderedPhase = phase;
+    phaseLinks.replaceChildren(
+      node("p", {class: "tutorial-label"}, label),
+      tutorialList(phase, Object.entries(phaseTutorials[phase]), label),
+    );
+  }
   updateEditorNote();
 }
 

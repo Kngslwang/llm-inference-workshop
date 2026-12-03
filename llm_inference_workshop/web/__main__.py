@@ -3,15 +3,20 @@
 import argparse
 from concurrent.futures import Future
 from dataclasses import replace
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 import json
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import signal
+import sysconfig
 from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import ParseError
+
+from markdown_it import MarkdownIt
 
 from ..cli import read_config
 from ..config import ENGINE_CHOICES, EngineConfig, LAYER_CHOICES
@@ -23,6 +28,40 @@ ASSETS = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
 MAX_BODY_BYTES = 256 * 1024
+TUTORIAL_PATH = re.compile(r"/tutorials/([a-z0-9-]+)/([a-z0-9-]+\.md)")
+INSTALL_ROOT = Path(__file__).resolve().parents[2]
+TUTORIAL_DATA = Path("share/llm-inference-workshop/tutorials")
+TUTORIAL_ROOTS = (
+    INSTALL_ROOT / "tutorials",
+    INSTALL_ROOT / TUTORIAL_DATA,
+    Path(sysconfig.get_path("data")) / TUTORIAL_DATA,
+)
+TUTORIAL_MARKDOWN = MarkdownIt("commonmark", {"html": False})
+
+
+def tutorial_html(source):
+    env = {}
+    tokens = TUTORIAL_MARKDOWN.parse(source, env)
+    title = tokens[1].content if tokens and tokens[0].tag == "h1" else "Tutorial"
+    article = TUTORIAL_MARKDOWN.renderer.render(tokens, TUTORIAL_MARKDOWN.options, env)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{escape(title)} | LLM Inference Workshop</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="shell tutorial-page">
+    <nav aria-label="Workshop"><a href="/">LLM Inference Workshop</a></nav>
+    <article class="panel tutorial-article">
+{article}
+    </article>
+  </main>
+</body>
+</html>
+""".encode("utf-8")
 
 
 class WebServer(ThreadingHTTPServer):
@@ -99,6 +138,15 @@ class Handler(BaseHTTPRequestHandler):
             name, content_type = ASSETS[path]
             data = files("llm_inference_workshop.web").joinpath("static").joinpath(name).read_bytes()
             self.send_bytes(200, content_type, data)
+        elif tutorial := TUTORIAL_PATH.fullmatch(path):
+            folder, filename = tutorial.groups()
+            for root in TUTORIAL_ROOTS:
+                candidate = (root / folder / filename).resolve()
+                if candidate.is_relative_to(root.resolve()) and candidate.is_file():
+                    content = tutorial_html(candidate.read_text(encoding="utf-8"))
+                    self.send_bytes(200, "text/html; charset=utf-8", content)
+                    return
+            self.send_json(404, {"error": "Tutorial not found."})
         else:
             self.send_json(404, {"error": "Not found."})
 
