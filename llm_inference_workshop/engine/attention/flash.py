@@ -21,6 +21,11 @@ def flash_attention(
             "FlashAttention backend does not support sliding_window or attn_logit_softcapping; "
             "use sdpa or standard attention"
         )
+    if getattr(metadata, "tree_mask", None) is not None:
+        raise ValueError(
+            "FlashAttention backend does not support 2-D tree speculation masks; "
+            "use sdpa, standard, or paged attention"
+        )
     if not query.is_cuda or attention_mask is not None:
         raise ValueError("FlashAttention requires CUDA and unpadded packed requests")
     if cache is not None:

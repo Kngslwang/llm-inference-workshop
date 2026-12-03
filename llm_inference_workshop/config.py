@@ -30,6 +30,14 @@ ENGINE_CHOICES = {
     "prefix": tuple(value.value for value in PrefixStrategy),
     "attention": tuple(value.value for value in AttentionBackend),
     "graph_scope": tuple(value.value for value in GraphScope),
+    "decoding": (
+        DecodingStrategy.NORMAL.value,
+        DecodingStrategy.NGRAM.value,
+        DecodingStrategy.DRAFT.value,
+        DecodingStrategy.TREE_SPECULATION.value,
+        DecodingStrategy.MEDUSA.value,
+        DecodingStrategy.EAGLE.value,
+    ),
     "weight_quantization": ("none", "int8", "int4", "fp8"),
     "kv_cache_quantization": ("none", "int8"),
     "parallelism": tuple(value.value for value in ParallelismStrategy),
@@ -66,16 +74,28 @@ class EngineConfig:
     rms_norm: str = "eager"
     max_sequence_tokens: Optional[int] = None
     graph_scope: GraphScope = GraphScope.DECODER
+    draft_model_id: Optional[str] = None
+    speculative_tokens: int = 4
+    ngram_size: int = 3
+    tree_width: int = 2
 
     def __post_init__(self):
         for name, choices in LAYER_CHOICES.items():
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of: {', '.join(choices)}")
+        decoding = DecodingStrategy(self.decoding)
+        if decoding is DecodingStrategy.DFLASH:
+            raise ValueError("decoding=dflash is not supported")
         scope = GraphScope(self.graph_scope)
         if scope is GraphScope.GREEDY and self.attention != AttentionBackend.FLASH_GRAPH:
             raise ValueError("graph_scope=greedy requires attention=flash-graph")
-        if min(self.max_batch_size, self.prefill_chunk_size, self.page_size, self.max_cache_pages) < 1:
-            raise ValueError("batch, chunk, and cache limits must be positive")
+        if decoding is not DecodingStrategy.NORMAL and self.attention == AttentionBackend.FLASH_GRAPH:
+            raise ValueError("flash-graph requires decoding=normal")
+        if min(
+            self.max_batch_size, self.prefill_chunk_size, self.page_size, self.max_cache_pages,
+            self.speculative_tokens, self.ngram_size, self.tree_width,
+        ) < 1:
+            raise ValueError("batch, chunk, cache, and speculation limits must be positive")
         if self.max_step_tokens < self.max_batch_size:
             raise ValueError("max_step_tokens must be at least max_batch_size")
         if self.prefix_cache_entries < 0:
@@ -87,9 +107,10 @@ class EngineConfig:
         """Protect legacy callers that only time or stream model layer choices."""
         defaults = EngineConfig()
         for field_name in (
-            "scheduler", "kv_cache", "prefix", "attention", "graph_scope", "parallelism", "compression",
+            "scheduler", "kv_cache", "prefix", "attention", "decoding", "graph_scope", "parallelism", "compression",
             "max_batch_size", "max_step_tokens", "prefill_chunk_size",
             "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
+            "draft_model_id", "speculative_tokens", "ngram_size", "tree_width",
         ):
             if getattr(self, field_name) != getattr(defaults, field_name):
                 raise ValueError(f"{field_name} requires the InferenceEngine runner or llm-inference-workshop CLI")

@@ -44,6 +44,11 @@ class PromptRun:
     text: str = ""
     finished_ms: float = 0
     reused_tokens: int = 0
+    prefill_done: bool = False
+    draft_tokens: int = 0
+    accepted_tokens: int = 0
+    decode_steps: int = 0
+    decode_emitted_tokens: int = 0
 
 
 class GpuMemory:
@@ -180,6 +185,9 @@ class InferenceService:
                 spec.supports_expert_parallel if spec is not None
                 else False if self.engine.model_id == QWEN3_0_6B else None
             ),
+            "model_type": spec.family if spec is not None else None,
+            "draft_compatible": bool(self.engine.draft_model_id),
+            "draft_model_id": self.engine.draft_model_id,
             "supported_model_types": list(SUPPORTED_MODEL_TYPES),
             "max_new_tokens": MAX_NEW_TOKENS,
             "default_max_new_tokens": self.default_max_new_tokens,
@@ -189,6 +197,7 @@ class InferenceService:
             "engine_limits": {name: getattr(self.engine, name) for name in (
                 "max_batch_size", "max_step_tokens", "prefill_chunk_size",
                 "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
+                "speculative_tokens", "ngram_size", "tree_width",
             )},
             "accepts_token_ids": True,
             "options": SELECTIONS,
@@ -352,6 +361,13 @@ class InferenceService:
                 for event in events:
                     run = runs[event.request_id]
                     run.reused_tokens = event.reused_tokens
+                    run.draft_tokens += getattr(event, "draft_tokens", 0)
+                    run.accepted_tokens += getattr(event, "accepted_tokens", 0)
+                    run.decode_steps += getattr(event, "decode_steps", 0)
+                    if not run.prefill_done:
+                        run.prefill_done = True
+                    elif event.token_id is not None:
+                        run.decode_emitted_tokens += 1
                     if event.finished:
                         run.finished_ms = arrived
                     if event.token_id is not None:
@@ -388,6 +404,16 @@ class InferenceService:
             requests = [generation_metrics(run.finished_ms, run.times, run.input_tokens) for run in ordered]
             for metrics, run in zip(requests, ordered):
                 metrics["reused_tokens"] = run.reused_tokens
+                metrics["draft_tokens"] = run.draft_tokens
+                metrics["accepted_tokens"] = run.accepted_tokens
+                metrics["decode_steps"] = run.decode_steps
+                metrics["decode_emitted_tokens"] = run.decode_emitted_tokens
+                metrics["acceptance_rate"] = (
+                    (run.accepted_tokens / run.draft_tokens) if run.draft_tokens > 0 else None
+                )
+                metrics["tokens_per_step"] = (
+                    (run.decode_emitted_tokens / run.decode_steps) if run.decode_steps > 0 else None
+                )
             texts = [self.tokenizer.decode(run.output, skip_special_tokens=True) for run in ordered]
             metrics = self.batch_metrics(requests, elapsed)
             emit({
@@ -410,8 +436,17 @@ class InferenceService:
         for key in ("ttft_ms", "ttst_ms", "tpot_ms"):
             samples = [request[key] for request in requests if request[key] is not None]
             metrics[key] = mean(samples) if samples else None
-        for key in ("input_tokens", "output_tokens", "reused_tokens"):
-            metrics[key] = sum(request[key] for request in requests)
+        for key in (
+            "input_tokens", "output_tokens", "reused_tokens",
+            "draft_tokens", "accepted_tokens", "decode_steps", "decode_emitted_tokens",
+        ):
+            metrics[key] = sum(request.get(key, 0) for request in requests)
+        metrics["acceptance_rate"] = (
+            (metrics["accepted_tokens"] / metrics["draft_tokens"]) if metrics["draft_tokens"] > 0 else None
+        )
+        metrics["tokens_per_step"] = (
+            (metrics["decode_emitted_tokens"] / metrics["decode_steps"]) if metrics["decode_steps"] > 0 else None
+        )
         gaps = [gap for request in requests for gap in request["itl_ms"]]
         metrics["itl_ms"] = gaps
         metrics["itl_p99_ms"] = percentile(gaps, 0.99)

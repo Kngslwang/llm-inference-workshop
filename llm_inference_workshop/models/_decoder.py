@@ -30,6 +30,7 @@ class DecoderOutput:
 class CausalLMOutput:
     logits: Tensor
     past_key_values: object
+    last_hidden_state: Optional[Tensor] = None
 
 
 class DecoderModule(nn.Module):
@@ -185,7 +186,8 @@ class DecoderForCausalLM(DecoderModule):
             hidden = self.model.pipeline_transfer(hidden, self.model.pipeline_devices[0])
         return self.lm_head(hidden)
 
-    def forward_padded(self, sequences, *, past_key_values, attention_kernel=standard_attention):
+    def forward_padded(self, sequences, *, past_key_values, attention_kernel=standard_attention,
+                       return_hidden_states: bool = False):
         """Run dense, right-padded projections and attend over each request's valid tokens."""
         lengths = tuple(tokens.numel() for tokens in sequences)
         width = max(lengths)
@@ -211,7 +213,11 @@ class DecoderForCausalLM(DecoderModule):
                 input_ids, past_key_values=past_key_values, position_ids=positions,
                 cache_position=positions, attention_kernel=attend_decode, use_cache=True,
             )
-            return CausalLMOutput(self.compute_logits(output.last_hidden_state), past_key_values)
+            hidden = output.last_hidden_state
+            return CausalLMOutput(
+                self.compute_logits(hidden), past_key_values,
+                last_hidden_state=hidden if return_hidden_states else None,
+            )
 
         input_ids = torch.stack([
             torch.nn.functional.pad(tokens, (0, width - length))
@@ -243,9 +249,14 @@ class DecoderForCausalLM(DecoderModule):
         hidden = output.last_hidden_state
         rows = torch.arange(len(lengths), device=hidden.device)
         last = torch.tensor(lengths, device=hidden.device) - 1
-        return CausalLMOutput(self.compute_logits(hidden[rows, last].unsqueeze(1)), past_key_values)
+        selected = hidden[rows, last].unsqueeze(1)
+        return CausalLMOutput(
+            self.compute_logits(selected), past_key_values,
+            last_hidden_state=selected if return_hidden_states else None,
+        )
 
-    def forward_packed(self, sequences, *, past_key_values=None, attention_kernel=standard_attention):
+    def forward_packed(self, sequences, *, past_key_values=None, attention_kernel=standard_attention,
+                       return_hidden_states: bool = False):
         """Return one next-token logit row per unpadded token sequence."""
         lengths = tuple(tokens.numel() for tokens in sequences)
         if not lengths or any(tokens.ndim != 1 or tokens.numel() == 0 for tokens in sequences):
@@ -299,9 +310,12 @@ class DecoderForCausalLM(DecoderModule):
         else:
             indices = torch.tensor(last_indices, device=output.last_hidden_state.device)
             hidden = output.last_hidden_state[0].index_select(0, indices).unsqueeze(1)
-        return CausalLMOutput(logits=self.compute_logits(hidden), past_key_values=caches)
+        return CausalLMOutput(
+            logits=self.compute_logits(hidden), past_key_values=caches,
+            last_hidden_state=hidden if return_hidden_states else None,
+        )
 
-    def forward(self, input_ids, *, logits_to_keep: int = 0, **model_kwargs):
+    def forward(self, input_ids, *, logits_to_keep: int = 0, return_hidden_states: bool = False, **model_kwargs):
         """Return logits for all tokens or just the last requested positions."""
         if logits_to_keep < 0:
             raise ValueError("logits_to_keep cannot be negative")
@@ -312,4 +326,5 @@ class DecoderForCausalLM(DecoderModule):
         return CausalLMOutput(
             logits=self.compute_logits(hidden),
             past_key_values=output.past_key_values,
+            last_hidden_state=hidden if return_hidden_states else None,
         )

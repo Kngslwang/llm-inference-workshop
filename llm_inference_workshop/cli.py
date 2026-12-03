@@ -9,7 +9,7 @@ from xml.etree import ElementTree
 from .config import ENGINE_CHOICES, EngineConfig, LAYER_CHOICES
 from .engine.attention import AttentionBackend, QKVProjection
 from .engine.compression import CompressionConfig
-from .engine.decoding import GraphScope
+from .engine.decoding import DecodingStrategy, GraphScope
 from .engine.kv_cache import KVCacheAllocation
 from .engine.parallelism import ParallelismStrategy
 from .engine.prefix import PrefixStrategy
@@ -21,12 +21,14 @@ ENGINE_ENUMS = {
     "kv_cache": KVCacheAllocation,
     "prefix": PrefixStrategy,
     "attention": AttentionBackend,
+    "decoding": DecodingStrategy,
     "graph_scope": GraphScope,
     "parallelism": ParallelismStrategy,
 }
 ENGINE_LIMITS = {
     "max_batch_size", "max_step_tokens", "prefill_chunk_size",
     "page_size", "max_cache_pages", "prefix_cache_entries", "max_sequence_tokens",
+    "speculative_tokens", "ngram_size", "tree_width",
 }
 COMPRESSION_FIELDS = {"weight_quantization", "kv_cache_quantization"}
 
@@ -42,7 +44,7 @@ def read_config(path: Path) -> GenerationRequest:
     if root.tag != "llm-inference-workshop" or root.attrib or (root.text or "").strip():
         raise ValueError("expected a <llm-inference-workshop> root with settings as child elements")
 
-    fields = {"model_id", "device", "max_new_tokens", *LAYER_CHOICES,
+    fields = {"model_id", "draft_model_id", "device", "max_new_tokens", *LAYER_CHOICES,
               *ENGINE_ENUMS, *ENGINE_LIMITS, *COMPRESSION_FIELDS}
     settings = {}
     for child in root:
@@ -95,6 +97,9 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default="-", help="Output file, or '-' or empty for stdout")
     parser.add_argument("--rope", choices=LAYER_CHOICES["rope"], help="Override the XML RoPE implementation")
     parser.add_argument("--graph-scope", choices=ENGINE_CHOICES["graph_scope"], help="Override the XML CUDA graph scope")
+    parser.add_argument("--decoding", choices=ENGINE_CHOICES["decoding"], help="Override the XML decoding strategy")
+    parser.add_argument("--draft-model", help="Override the draft model or Medusa/EAGLE head checkpoint")
+    parser.add_argument("--speculative-tokens", type=int, help="Override speculative draft token horizon")
     args = parser.parse_args(argv)
 
     if any(not prompt.strip() for prompt in args.prompt):
@@ -106,6 +111,11 @@ def main(argv=None) -> int:
             device=args.device or request.engine.device,
             rope=args.rope or request.engine.rope,
             graph_scope=args.graph_scope or request.engine.graph_scope,
+            decoding=DecodingStrategy(args.decoding) if args.decoding else request.engine.decoding,
+            draft_model_id=args.draft_model or request.engine.draft_model_id,
+            speculative_tokens=(
+                args.speculative_tokens if args.speculative_tokens is not None else request.engine.speculative_tokens
+            ),
         )
     except (OSError, ElementTree.ParseError, ValueError) as error:
         parser.error(f"{args.config}: {error}")

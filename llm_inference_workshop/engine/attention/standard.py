@@ -21,13 +21,58 @@ class AttentionKernel(Protocol):
     ) -> Tensor: ...
 
 
+def build_attention_mask(
+    *,
+    past_length: int,
+    key_length: int,
+    device: torch.device,
+    cache_position: Optional[Tensor] = None,
+    attention_mask: Optional[Tensor] = None,
+    sliding_window: Optional[int] = None,
+    metadata: object = None,
+) -> Tensor:
+    """Build causal/sliding/tree boolean visibility mask over ``[past_length + q_len]`` slots."""
+    q_len = key_length - past_length
+    if sliding_window is not None and sliding_window < 1:
+        raise ValueError("sliding_window must be positive")
+    tree_mask = getattr(metadata, "tree_mask", None)
+    if tree_mask is None:
+        query_slots = torch.arange(past_length, key_length, device=device)
+        key_slots = torch.arange(key_length, device=device)
+        allowed = key_slots <= query_slots[:, None]
+        if sliding_window is not None:
+            allowed = allowed & ((query_slots[:, None] - key_slots) < sliding_window)
+    else:
+        if tree_mask.shape != (q_len, q_len):
+            raise ValueError(f"metadata.tree_mask must have shape {(q_len, q_len)}, got {tuple(tree_mask.shape)}")
+        prefix_allowed = torch.ones((q_len, past_length), device=device, dtype=torch.bool)
+        suffix_allowed = tree_mask.to(device=device, dtype=torch.bool)
+        if sliding_window is not None:
+            pos = (
+                torch.arange(q_len, device=device)
+                if cache_position is None
+                else cache_position.reshape(-1).to(device)
+            )
+            depths = pos - pos.min()
+            if past_length > 0:
+                prefix_slots = torch.arange(past_length, device=device)
+                prefix_dist = (past_length + depths[:, None]) - prefix_slots[None, :]
+                prefix_allowed = prefix_allowed & (prefix_dist < sliding_window)
+            suffix_allowed = suffix_allowed & ((depths[:, None] - depths[None, :]) < sliding_window)
+        allowed = torch.cat((prefix_allowed, suffix_allowed), dim=-1)
+
+    if attention_mask is not None:
+        allowed = allowed & attention_mask[:, None, None, :].to(device=device, dtype=torch.bool)
+    return allowed
+
+
 def standard_attention(
     query: Tensor, key: Tensor, value: Tensor, *,
     layer_idx: int, cache: object, cache_position: Tensor,
     attention_mask: Optional[Tensor], scale: float, metadata: object,
     sliding_window: Optional[int] = None, softcap: Optional[float] = None,
 ) -> Tensor:
-    """Compute dense grouped-query attention with optional sliding window, softcap, and key padding."""
+    """Compute dense grouped-query attention with optional sliding window, softcap, tree mask, and padding."""
     past_length = 0
     if cache is not None:
         past_length = cache.get_seq_length(layer_idx)
@@ -36,18 +81,15 @@ def standard_attention(
     if attention_mask is not None and attention_mask.shape != (query.size(0), key_length):
         raise ValueError("attention_mask must cover every cached and current token")
 
-    # Dense cache slots use append order. RoPE positions are handled separately.
-    query_slots = torch.arange(past_length, key_length, device=query.device)
-    key_slots = torch.arange(key_length, device=query.device)
-    allowed = key_slots <= query_slots[:, None]
-    if sliding_window is not None:
-        if sliding_window < 1:
-            raise ValueError("sliding_window must be positive")
-        allowed = allowed & ((query_slots[:, None] - key_slots) < sliding_window)
-    if attention_mask is not None:
-        allowed = allowed & attention_mask[:, None, None, :].to(
-            device=query.device, dtype=torch.bool
-        )
+    allowed = build_attention_mask(
+        past_length=past_length,
+        key_length=key_length,
+        device=query.device,
+        cache_position=cache_position,
+        attention_mask=attention_mask,
+        sliding_window=sliding_window,
+        metadata=metadata,
+    )
 
     if cache is not None:
         key, value = cache.update(key, value, layer_idx)

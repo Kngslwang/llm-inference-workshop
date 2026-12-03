@@ -5,10 +5,12 @@ from enum import Enum
 
 class DecodingStrategy(str, Enum):
     NORMAL = "normal"
-    EAGLE = "eagle"
-    MEDUSA = "medusa"
-    DFLASH = "dflash"
+    NGRAM = "ngram"
+    DRAFT = "draft"
     TREE_SPECULATION = "tree-speculation"
+    MEDUSA = "medusa"
+    EAGLE = "eagle"
+    DFLASH = "dflash"
 
 
 class GraphScope(str, Enum):

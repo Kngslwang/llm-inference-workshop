@@ -723,7 +723,12 @@ class MLXInferenceEngine:
             if not stopped:
                 req.output.append(token)
             finished = stopped or len(req.output) == req.limit
-            events.append(GenerationEvent(req.id, None if stopped else token, finished, req.reused))
+            events.append(
+                GenerationEvent(
+                    req.id, None if stopped else token, finished, req.reused,
+                    decode_steps=1 if consumed == 0 else 0,
+                )
+            )
             if finished:
                 self._discard_pending()
                 self.cancel(req.id)

@@ -85,6 +85,53 @@ class ContiguousKVCache:
             if conv is not None:
                 conv.truncate(length)
 
+    def compact_suffix(self, base_len: int, keep_offsets: list[int]) -> None:
+        """Compact non-contiguous accepted tree tokens after ``base_len`` in-place (CoW-safe)."""
+        if base_len < 0 or any(offset < 0 for offset in keep_offsets):
+            raise ValueError("base_len and keep_offsets must be non-negative")
+        if not self._layers:
+            if base_len or keep_offsets:
+                raise ValueError("cannot compact an empty cache")
+            return
+        if not keep_offsets:
+            self.truncate(base_len)
+            return
+        if keep_offsets == list(range(len(keep_offsets))):
+            self.truncate(base_len + len(keep_offsets))
+            return
+        if len(set(keep_offsets)) != len(keep_offsets) or any(a >= b for a, b in zip(keep_offsets, keep_offsets[1:])):
+            raise ValueError("keep_offsets must be strictly increasing")
+        end = base_len + len(keep_offsets)
+        for layer_idx, (k, v) in list(self._layers.items()):
+            stored = k.size(-2)
+            if base_len > stored or keep_offsets[-1] >= stored - base_len:
+                raise ValueError("keep_offsets exceed the stored cache length")
+            gather_idx = torch.tensor([base_len + o for o in keep_offsets], device=k.device, dtype=torch.long)
+            kept_k = k.index_select(-2, gather_idx)
+            kept_v = v.index_select(-2, gather_idx)
+            buf = self._buffers.get(layer_idx)
+            can_reuse = (
+                layer_idx not in self._shared
+                and buf is not None
+                and k.untyped_storage().data_ptr() == buf[0].untyped_storage().data_ptr()
+                and v.untyped_storage().data_ptr() == buf[1].untyped_storage().data_ptr()
+                and end <= buf[0].size(-2)
+            )
+            if can_reuse:
+                buf_k, buf_v = buf
+            else:
+                cap = max(end, 64)
+                buf_k = torch.empty((*k.shape[:-2], cap, k.size(-1)), dtype=k.dtype, device=k.device)
+                buf_v = torch.empty((*v.shape[:-2], cap, v.size(-1)), dtype=v.dtype, device=v.device)
+                if base_len > 0:
+                    buf_k[..., :base_len, :].copy_(k[..., :base_len, :])
+                    buf_v[..., :base_len, :].copy_(v[..., :base_len, :])
+                self._buffers[layer_idx] = (buf_k, buf_v)
+                self._shared.discard(layer_idx)
+            buf_k[..., base_len:end, :].copy_(kept_k)
+            buf_v[..., base_len:end, :].copy_(kept_v)
+            self._layers[layer_idx] = (buf_k[..., :end, :], buf_v[..., :end, :])
+
     def fork(self, length: int):
         child = ContiguousKVCache()
         child._layers = dict(self._layers)

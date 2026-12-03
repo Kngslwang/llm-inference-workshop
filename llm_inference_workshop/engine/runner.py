@@ -13,8 +13,18 @@ from .attention.online import paged_attention
 from .attention.sdpa import sdpa_attention
 from .attention.standard import standard_attention
 from .compression.kv import QuantizedKVCache
+from .decoding import DecodingStrategy
 from .decoding.cuda_graph import GraphDecoder, load_flash_kv
 from .decoding.greedy import load_model, resolve_target_device, validate_token_budget
+from .decoding.speculative import (
+    DraftModelProposer,
+    EagleHeadAdapter,
+    MedusaHeadAdapter,
+    NgramProposer,
+    TreeDraftProposer,
+    verify_linear,
+    verify_tree,
+)
 from .mlx_backend import validate_mlx_options
 from .kv_cache import KVCacheAllocation
 from .kv_cache.contiguous import ContiguousKVCache
@@ -24,6 +34,8 @@ from .parallelism.context import ContextKVCache, context_attention
 from .prefix import PrefixStrategy
 from .prefix.reuse import HashPrefixCache, NoPrefixCache, RadixPrefixCache
 from .scheduler.batching import BatchScheduler
+from ..config import CompressionConfig
+from ..models._decoder import _logical_seq_length
 from ..models.checkpoint import resolve_checkpoint
 from ..models.config import ModelConfig
 from ..utils.tokenizer import load_tokenizer
@@ -44,6 +56,10 @@ class Request:
     prefilled: int = 0
     reused: int = 0
     output: list = field(default_factory=list)
+    draft_tokens: int = 0
+    accepted_tokens: int = 0
+    decode_steps: int = 0
+    last_hidden: Optional[torch.Tensor] = None
 
 
 @dataclass(frozen=True)
@@ -52,19 +68,27 @@ class GenerationEvent:
     token_id: Optional[int]
     finished: bool
     reused_tokens: int
+    draft_tokens: int = 0
+    accepted_tokens: int = 0
+    decode_steps: int = 0
 
 
 class InferenceEngine:
     """Own a loaded model, request queue, and prefix cache within one trust domain."""
 
-    def __init__(self, model, tokenizer, options, device):
+    def __init__(self, model, tokenizer, options, device, *, draft_model=None):
         self.model = model
         self.tokenizer = tokenizer
         self.options = options
         self.device = torch.device(device)
-        self.validate(options, self.device)
+        self.validate(options, self.device, has_draft_model=draft_model is not None)
         if options.max_sequence_tokens is not None and options.max_sequence_tokens > model.config.max_position_embeddings:
             raise ValueError("max_sequence_tokens exceeds the checkpoint context length")
+        self.decoding = DecodingStrategy(options.decoding)
+        if self.decoding is not DecodingStrategy.NORMAL and getattr(model.config, "model_type", "") in (
+            "inkling2_loop", "inkling2_loop_text"
+        ):
+            raise ValueError("speculative decoding does not support Inkling-2-Loop models")
         self.distributed = self.requires_distributed(options)
         self.ids = count()
         paged = options.kv_cache == KVCacheAllocation.PAGED
@@ -97,6 +121,7 @@ class InferenceEngine:
                 model, options.max_batch_size, self.device, context_limit=options.max_sequence_tokens,
                 scope=options.graph_scope,
             )
+        self.proposer = self._build_proposer(options, model, draft_model)
         if options.parallelism == ParallelismStrategy.CONTEXT:
             self.make_cache = ContextKVCache
             self.attention = context_attention
@@ -111,6 +136,56 @@ class InferenceEngine:
         self.stop_ids = {eos} if isinstance(eos, int) else set(eos or ())
         if tokenizer.eos_token_id is not None:
             self.stop_ids.add(tokenizer.eos_token_id)
+
+    def _build_proposer(self, options, model, draft_model):
+        def resolve_draft_decoder():
+            if draft_model is not None:
+                if draft_model.config.vocab_size != model.config.vocab_size:
+                    raise ValueError("draft model vocab_size must match target model")
+                return draft_model
+            draft_ckpt = resolve_checkpoint(options.draft_model_id)
+            draft_cfg = ModelConfig.from_directory(draft_ckpt)
+            if draft_cfg.vocab_size != model.config.vocab_size:
+                raise ValueError("draft model vocab_size must match target model")
+            draft_options = replace(
+                options,
+                model_id=options.draft_model_id,
+                draft_model_id=None,
+                decoding="normal",
+                prefix="none",
+                attention="standard",
+                kv_cache="contiguous",
+                graph_scope="decoder",
+                compression=CompressionConfig(),
+            )
+            return load_model(draft_ckpt, draft_cfg, self.device, draft_options)
+
+        target_dtype = next((param.dtype for param in model.parameters()), torch.float32)
+        if self.decoding is DecodingStrategy.NORMAL:
+            return None
+        if self.decoding is DecodingStrategy.NGRAM:
+            return NgramProposer(ngram_size=options.ngram_size)
+        if self.decoding is DecodingStrategy.DRAFT:
+            return DraftModelProposer(resolve_draft_decoder(), self.device)
+        if self.decoding is DecodingStrategy.TREE_SPECULATION:
+            loaded_draft = resolve_draft_decoder() if (draft_model is not None or options.draft_model_id) else None
+            return TreeDraftProposer(
+                tree_width=options.tree_width,
+                ngram_size=options.ngram_size,
+                draft_model=loaded_draft,
+                device=self.device,
+            )
+        if self.decoding is DecodingStrategy.MEDUSA:
+            head_dir = resolve_checkpoint(
+                options.draft_model_id, allow_patterns=["config.json", "*.safetensors", "*.index.json"]
+            )
+            return MedusaHeadAdapter(head_dir, model, self.device, target_dtype)
+        if self.decoding is DecodingStrategy.EAGLE:
+            head_dir = resolve_checkpoint(
+                options.draft_model_id, allow_patterns=["config.json", "*.safetensors", "*.index.json"]
+            )
+            return EagleHeadAdapter(head_dir, model, self.device, target_dtype)
+        raise ValueError(f"unsupported decoding strategy: {self.decoding.value}")
 
     @staticmethod
     def sharded_layers(options):
@@ -130,7 +205,7 @@ class InferenceEngine:
         return options
 
     @classmethod
-    def validate(cls, options, device):
+    def validate(cls, options, device, *, has_draft_model=False):
         device_type = getattr(device, "type", str(device).split(":")[0])
         if device_type == "mlx":
             validate_mlx_options(options)
@@ -177,8 +252,20 @@ class InferenceEngine:
         if quant.weight_quantization and (shard or parallel in (ParallelismStrategy.TENSOR, ParallelismStrategy.EXPERT)
                                           or options.mlp != "separate"):
             raise ValueError("quantized weights require unsharded layers and a separate gate/up MLP")
-        if options.decoding != "normal":
-            raise ValueError("the runner supports normal greedy decoding")
+        decoding = DecodingStrategy(options.decoding)
+        if decoding is DecodingStrategy.DFLASH:
+            raise ValueError("decoding=dflash is not supported")
+        if decoding is not DecodingStrategy.NORMAL:
+            if attention is AttentionBackend.FLASH_GRAPH:
+                raise ValueError("speculative decoding does not support flash-graph")
+            if decoding is DecodingStrategy.TREE_SPECULATION and attention is AttentionBackend.FLASH:
+                raise ValueError("tree-speculation requires standard, sdpa, or paged attention")
+            if parallel is not ParallelismStrategy.SINGLE_GPU or world != 1 or shard:
+                raise ValueError("speculative decoding requires single-device unsharded layers")
+            if decoding in (DecodingStrategy.DRAFT, DecodingStrategy.MEDUSA, DecodingStrategy.EAGLE) and not (
+                getattr(options, "draft_model_id", None) or has_draft_model
+            ):
+                raise ValueError(f"decoding={decoding.value} requires draft_model_id")
 
     @classmethod
     def from_pretrained(cls, options, *, device=None):
@@ -219,6 +306,8 @@ class InferenceEngine:
         request = self.scheduler.remove(request_id)
         if request is None:
             return False
+        if self.proposer is not None:
+            self.proposer.clear_request(request_id)
         if request.cache is not None:
             request.cache.close()
         return True
@@ -253,6 +342,9 @@ class InferenceEngine:
         # Decode first, then share the remaining budget across prefill requests.
         decodes = [req for req in active if req.prefilled == len(req.prompt)]
         prefills = [req for req in active if req.prefilled < len(req.prompt)]
+        if self.decoding is not DecodingStrategy.NORMAL:
+            return self._step_speculative(decodes, prefills)
+
         budget = self.options.max_step_tokens - len(decodes)
         if self.graph_decoder is not None or not decodes:
             tasks = [(req, None, 0) for req in decodes]
@@ -286,16 +378,131 @@ class InferenceEngine:
             if not stopped:
                 req.output.append(token)
             finished = stopped or len(req.output) == req.limit
-            events.append(GenerationEvent(req.id, None if stopped else token, finished, req.reused))
+            events.append(GenerationEvent(
+                req.id, None if stopped else token, finished, req.reused,
+                decode_steps=1 if consumed == 0 else 0,
+            ))
             if finished:
                 self.cancel(req.id)
         return events
 
-    def _forward_tasks(self, tasks):
+    def _step_speculative(self, decodes, prefills):
+        events = []
+        if prefills:
+            need_hidden = self.decoding in (DecodingStrategy.MEDUSA, DecodingStrategy.EAGLE)
+            budget = max(len(prefills), self.options.max_step_tokens - len(decodes))
+            prefill_tasks = []
+            for index, req in enumerate(prefills):
+                keep = len(prefills) - index - 1
+                count = min(budget - keep, self.options.prefill_chunk_size, len(req.prompt) - req.prefilled)
+                prefill_tasks.append((req, req.tokens[req.prefilled:req.prefilled + count], count))
+                budget -= count
+            out = self._forward_tasks(prefill_tasks, return_hidden_states=need_hidden)
+            chosen, hidden_rows = out if need_hidden else (out, None)
+            for idx, ((req, _, consumed), token) in enumerate(zip(prefill_tasks, chosen.tolist())):
+                req.prefilled += consumed
+                if req.prefilled < len(req.prompt):
+                    continue
+                if hidden_rows is not None:
+                    req.last_hidden = hidden_rows[idx:idx + 1]
+                self.prefix.remember(req.prompt, req.cache)
+                stopped = not req.ignore_eos and token in self.stop_ids
+                if not stopped:
+                    req.output.append(token)
+                finished = stopped or len(req.output) == req.limit
+                events.append(GenerationEvent(
+                    req.id, None if stopped else token, finished, req.reused, decode_steps=0,
+                ))
+                if finished:
+                    self.cancel(req.id)
+        for req in decodes:
+            events.extend(self._speculative_decode_step(req))
+        return events
+
+    def _speculative_decode_step(self, req):
+        remaining = req.limit - len(req.output)
+        if remaining <= 0:
+            return []
+        base_logical = _logical_seq_length(req.cache)
+        max_seq = self.options.max_sequence_tokens or self.model.config.max_position_embeddings
+        max_draft = min(self.options.speculative_tokens, remaining - 1, max(0, max_seq - (base_logical + 1)))
+        if self.pool is not None:
+            free_pages = max(0, self.pool.capacity - self.pool.live.get(0, 0))
+            free_slack = free_pages * self.pool.page_size + (
+                (-req.cache.get_seq_length()) % self.pool.page_size
+            )
+            max_draft = min(max_draft, max(0, free_slack - 1))
+            max_tree_nodes = max(1, min(max_seq - base_logical, free_slack))
+        else:
+            max_tree_nodes = max(1, max_seq - base_logical)
+
+        last_tok = req.output[-1]
+        history = list(req.prompt) + req.output
+        if self.decoding in (DecodingStrategy.NGRAM, DecodingStrategy.DRAFT):
+            drafts = self.proposer.propose(req.id, history, max_draft)
+            res = verify_linear(
+                self.model, req.cache, last_tok, drafts, attention_kernel=self.attention, device=self.device,
+            )
+        elif self.decoding is DecodingStrategy.TREE_SPECULATION:
+            tree = self.proposer.propose_tree(
+                req.id, history, max_draft, max_nodes=min(self.proposer.max_nodes, max_tree_nodes),
+            )
+            res = verify_tree(
+                self.model, req.cache, tree, attention_kernel=self.attention, device=self.device,
+            )
+        elif self.decoding is DecodingStrategy.MEDUSA:
+            drafts = self.proposer.propose(req.id, req.last_hidden, max_draft)
+            res = verify_linear(
+                self.model, req.cache, last_tok, drafts, attention_kernel=self.attention,
+                device=self.device, return_hidden=True,
+            )
+            req.last_hidden = res.last_hidden
+        elif self.decoding is DecodingStrategy.EAGLE:
+            prior_hidden = req.last_hidden
+            drafts = self.proposer.propose(
+                req.id, last_tok, prior_hidden, base_logical, max_draft, attention_kernel=self.attention,
+            )
+            res = verify_linear(
+                self.model, req.cache, last_tok, drafts, attention_kernel=self.attention,
+                device=self.device, return_hidden=True,
+            )
+            self.proposer.commit_steps(
+                req.id, [last_tok, *res.emitted_tokens[:-1]], prior_hidden, res.hidden_sequence,
+                base_logical, attention_kernel=self.attention,
+            )
+            req.last_hidden = res.last_hidden
+        else:
+            raise ValueError(f"unsupported decoding strategy: {self.decoding.value}")
+
+        req.draft_tokens += res.draft_count
+        req.accepted_tokens += res.accepted_count
+        req.decode_steps += 1
+        events = []
+        for idx, token in enumerate(res.emitted_tokens):
+            stopped = not req.ignore_eos and token in self.stop_ids
+            if not stopped:
+                req.output.append(token)
+            finished = stopped or len(req.output) == req.limit
+            events.append(GenerationEvent(
+                req.id, None if stopped else token, finished, req.reused,
+                draft_tokens=res.draft_count if idx == 0 else 0,
+                accepted_tokens=res.accepted_count if idx == 0 else 0,
+                decode_steps=1 if idx == 0 else 0,
+            ))
+            if finished:
+                self.cancel(req.id)
+                break
+        return events
+
+    def _forward_tasks(self, tasks, *, return_hidden_states=False):
+        hidden_kw = {"return_hidden_states": True} if return_hidden_states else {}
         if len(tasks) == 1 and self.options.input_layout == "dense":
             req, tokens, _ = tasks[0]
-            result = self.model(tokens[None], past_key_values=req.cache, use_cache=True,
-                                logits_to_keep=1, attention_kernel=self.attention)
+            result = self.model(
+                tokens[None], past_key_values=req.cache, use_cache=True,
+                logits_to_keep=1, attention_kernel=self.attention,
+                **hidden_kw,
+            )
         else:
             forward_batch = (self.model.forward_packed if self.options.input_layout == "packed"
                              else self.model.forward_padded)
@@ -303,8 +510,12 @@ class InferenceEngine:
                 tuple(tokens for _, tokens, _ in tasks),
                 past_key_values=tuple(req.cache for req, _, _ in tasks),
                 attention_kernel=self.attention,
+                **hidden_kw,
             )
-        return result.logits[:, 0].argmax(-1)
+        chosen = result.logits[:, 0].argmax(-1)
+        if return_hidden_states:
+            return chosen, result.last_hidden_state[:, 0:1, :]
+        return chosen
 
     def generate(self, prompts, max_new_tokens):
         """Return completions in input order. Reuse this engine for prefix-cache hits."""
@@ -332,6 +543,8 @@ class InferenceEngine:
             self.pool.free.clear()
         if self.graph_decoder is not None:
             self.graph_decoder.close()
+        if self.proposer is not None:
+            self.proposer.close()
 
     def __enter__(self):
         return self

@@ -18,15 +18,16 @@ from ..engine.compression.formats import (
 from ..layers.projection import PackedQKVLinear
 
 
-def resolve_checkpoint(source: str) -> Path:
+def resolve_checkpoint(source: str, *, allow_patterns=None) -> Path:
     path = Path(source).expanduser()
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
 
+    patterns = allow_patterns or ["config.json", "model.safetensors.index.json", "model*.safetensors"]
     return Path(snapshot_download(
         repo_id=source,
-        allow_patterns=["config.json", "model.safetensors.index.json", "model*.safetensors"],
+        allow_patterns=patterns,
     ))
 
 

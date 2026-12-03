@@ -211,6 +211,9 @@ def main():
     parser.add_argument("--device", help="Override the inference device")
     parser.add_argument("--rope", choices=LAYER_CHOICES["rope"], help="Set the initial RoPE selection")
     parser.add_argument("--graph-scope", choices=ENGINE_CHOICES["graph_scope"], help="Set the initial CUDA graph scope")
+    parser.add_argument("--decoding", choices=ENGINE_CHOICES["decoding"], help="Set the initial decoding strategy")
+    parser.add_argument("--draft-model", help="Path or Hugging Face ID for a draft, Medusa, or EAGLE checkpoint")
+    parser.add_argument("--speculative-tokens", type=int, help="Maximum speculative draft tokens per step")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     try:
@@ -218,7 +221,16 @@ def main():
             raise ValueError("port must be between 0 and 65535")
         request = read_config(args.config) if args.config else None
         engine = request.engine if request else EngineConfig()
-        engine = replace(engine, model_id=args.model or engine.model_id, device=args.device or engine.device)
+        engine = replace(
+            engine,
+            model_id=args.model or engine.model_id,
+            device=args.device or engine.device,
+            draft_model_id=args.draft_model or engine.draft_model_id,
+            speculative_tokens=(
+                args.speculative_tokens if args.speculative_tokens is not None else engine.speculative_tokens
+            ),
+        )
+        from ..engine.decoding import DecodingStrategy
         from ..engine.parallelism.runtime import inference_device, is_primary
         from .inference import InferenceService
 
@@ -232,6 +244,7 @@ def main():
                     service.engine,
                     rope=args.rope or service.engine.rope,
                     graph_scope=args.graph_scope or service.engine.graph_scope,
+                    decoding=DecodingStrategy(args.decoding) if args.decoding else service.engine.decoding,
                 )
                 if not is_primary():
                     service.work()

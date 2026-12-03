@@ -57,6 +57,7 @@ class PagedKVCache:
         self.tables = {}
         self.lengths = {}
         self._evicted = {}
+        self._dtype = None
 
     def get_seq_length(self, layer_idx=0):
         return self.lengths.get(layer_idx, 0)
@@ -71,6 +72,7 @@ class PagedKVCache:
             self._evicted[layer_idx] = self._evicted.get(layer_idx, 0) + dropped
 
     def append(self, key, value, layer_idx):
+        self._dtype = key.dtype
         pages = self.tables.setdefault(layer_idx, [])
         size = self.pool.page_size
         length = self.get_seq_length(layer_idx)
@@ -141,6 +143,39 @@ class PagedKVCache:
             self._inkling2_conv = conv
         else:
             self.__dict__.pop("_inkling2_conv", None)
+
+    def compact_suffix(self, base_len: int, keep_offsets: list[int]) -> None:
+        if base_len < 0 or any(offset < 0 for offset in keep_offsets):
+            raise ValueError("base_len and keep_offsets must be non-negative")
+        if not self.tables:
+            if base_len or keep_offsets:
+                raise ValueError("cannot compact an empty cache")
+            return
+        if not keep_offsets:
+            self.truncate(base_len)
+            return
+        if keep_offsets == list(range(len(keep_offsets))):
+            self.truncate(base_len + len(keep_offsets))
+            return
+        if len(set(keep_offsets)) != len(keep_offsets) or any(a >= b for a, b in zip(keep_offsets, keep_offsets[1:])):
+            raise ValueError("keep_offsets must be strictly increasing")
+        dtype = self._dtype or torch.float32
+        kept_by_layer = {}
+        for layer_idx in list(self.tables):
+            stored = self.get_seq_length(layer_idx)
+            if base_len > stored or keep_offsets[-1] >= stored - base_len:
+                raise ValueError("keep_offsets exceed the stored cache length")
+            keys, values = zip(*self.blocks(layer_idx, dtype))
+            full_k = torch.cat(keys, dim=-2)
+            full_v = torch.cat(values, dim=-2)
+            gather_idx = torch.tensor([base_len + o for o in keep_offsets], device=full_k.device, dtype=torch.long)
+            kept_by_layer[layer_idx] = (
+                full_k.index_select(-2, gather_idx),
+                full_v.index_select(-2, gather_idx),
+            )
+        self.truncate(base_len)
+        for layer_idx, (kept_k, kept_v) in kept_by_layer.items():
+            self.append(kept_k, kept_v, layer_idx)
 
     def close(self):
         for layer, pages in self.tables.items():

@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 
 from ..kv_cache.paged import PagedKVCache
+from .standard import build_attention_mask
 
 
 class OnlineSoftmax:
@@ -58,27 +59,29 @@ def paged_attention(
     attention_mask, scale, metadata,
     sliding_window: Optional[int] = None, softcap: Optional[float] = None,
 ):
-    """Compute causal attention one physical KV page at a time."""
+    """Compute causal/tree attention one physical KV page at a time."""
     if not isinstance(cache, PagedKVCache):
         raise TypeError("paged attention requires paged KV allocation")
-    if sliding_window is not None and sliding_window < 1:
-        raise ValueError("sliding_window must be positive")
     previous = cache.get_seq_length(layer_idx)
     end = previous + key.size(-2)
     if attention_mask is not None and attention_mask.shape != (query.size(0), end):
         raise ValueError("attention_mask must cover every cached and current token")
+    allowed_full = build_attention_mask(
+        past_length=previous,
+        key_length=end,
+        device=query.device,
+        cache_position=cache_position,
+        attention_mask=attention_mask,
+        sliding_window=sliding_window,
+        metadata=metadata,
+    )
+    if allowed_full.ndim == 4:
+        allowed_full = allowed_full.unsqueeze(1)
     cache.append(key, value, layer_idx)
-    query_slots = torch.arange(previous, end, device=query.device)
     softmax = OnlineSoftmax(query, key.size(1), scale, softcap=softcap)
     start = 0
     for page_key, page_value in cache.blocks(layer_idx, query.dtype):
         stop = start + page_key.size(-2)
-        slots = torch.arange(start, stop, device=query.device)
-        allowed = slots <= query_slots[:, None]
-        if sliding_window is not None:
-            allowed = allowed & ((query_slots[:, None] - slots) < sliding_window)
-        if attention_mask is not None:
-            allowed = allowed & attention_mask[:, None, None, None, start:stop].bool()
-        softmax.add(page_key, page_value, allowed)
+        softmax.add(page_key, page_value, allowed_full[..., start:stop])
         start = stop
     return softmax.finish()

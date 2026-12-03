@@ -87,6 +87,55 @@ class QuantizedKVCache(ContiguousKVCache):
             if conv is not None:
                 conv.truncate(length)
 
+    def compact_suffix(self, base_len: int, keep_offsets: list[int]) -> None:
+        if base_len < 0 or any(offset < 0 for offset in keep_offsets):
+            raise ValueError("base_len and keep_offsets must be non-negative")
+        if not self._layers:
+            if base_len or keep_offsets:
+                raise ValueError("cannot compact an empty cache")
+            return
+        if not keep_offsets:
+            self.truncate(base_len)
+            return
+        if keep_offsets == list(range(len(keep_offsets))):
+            self.truncate(base_len + len(keep_offsets))
+            return
+        if len(set(keep_offsets)) != len(keep_offsets) or any(a >= b for a, b in zip(keep_offsets, keep_offsets[1:])):
+            raise ValueError("keep_offsets must be strictly increasing")
+        end = base_len + len(keep_offsets)
+        for layer_idx, pieces in list(self._layers.items()):
+            stored = pieces[0].size(-2)
+            if base_len > stored or keep_offsets[-1] >= stored - base_len:
+                raise ValueError("keep_offsets exceed the stored cache length")
+            gather_idx = torch.tensor([base_len + o for o in keep_offsets], device=pieces[0].device, dtype=torch.long)
+            kept_pieces = tuple(part.index_select(-2, gather_idx) for part in pieces)
+            buf = self._buffers.get(layer_idx)
+            can_reuse = (
+                layer_idx not in self._shared
+                and buf is not None
+                and all(
+                    part.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+                    for part, b in zip(pieces, buf)
+                )
+                and end <= buf[0].size(-2)
+            )
+            if can_reuse:
+                buf_parts = buf
+            else:
+                cap = max(end, 64)
+                buf_parts = tuple(
+                    torch.empty((*part.shape[:-2], cap, part.size(-1)), dtype=part.dtype, device=part.device)
+                    for part in pieces
+                )
+                if base_len > 0:
+                    for dst, src in zip(buf_parts, pieces):
+                        dst[..., :base_len, :].copy_(src[..., :base_len, :])
+                self._buffers[layer_idx] = buf_parts
+                self._shared.discard(layer_idx)
+            for dst, kept in zip(buf_parts, kept_pieces):
+                dst[..., base_len:end, :].copy_(kept)
+            self._layers[layer_idx] = tuple(dst[..., :end, :] for dst in buf_parts)
+
     def fork(self, length):
         child = QuantizedKVCache()
         child._layers = dict(self._layers)

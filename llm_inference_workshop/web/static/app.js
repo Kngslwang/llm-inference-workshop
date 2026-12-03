@@ -9,6 +9,7 @@ const engineFields = {
   graph_scope: ["CUDA graph scope", {decoder: "Decoder forward", greedy: "Decoder + LM head + greedy selection"}],
   weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights", int4: "INT4 weights", fp8: "FP8 weights"}],
   kv_cache_quantization: ["KV compression", {none: "Original precision", int8: "INT8 KV cache"}],
+  decoding: ["Decoding strategy", {normal: "Normal greedy", ngram: "N-gram lookup", draft: "Draft model", "tree-speculation": "Tree speculation", medusa: "Medusa heads", eagle: "EAGLE draft head"}],
   parallelism: ["Parallelism", {"single-gpu": "Single device", tensor: "Tensor parallel", pipeline: "Pipeline placement", expert: "Expert parallel", context: "Context parallel"}],
 };
 const fields = {
@@ -31,6 +32,7 @@ const tutorials = {
   graph_scope: ["cuda-graph-scope", {decoder: "decoder-forward", greedy: "decoder-with-lm-head-and-greedy-selection"}],
   weight_quantization: ["weight-quantization", {none: "original-precision", int8: "int8-weights", int4: "int4-weights", fp8: "fp8-weights"}],
   kv_cache_quantization: ["kv-cache-quantization", {none: "original-precision", int8: "int8-kv-cache"}],
+  decoding: ["decoding", {normal: "normal-decoding", ngram: "ngram-speculation", draft: "draft-model-speculation", "tree-speculation": "tree-speculation", medusa: "medusa-heads", eagle: "eagle-draft-head"}],
   parallelism: ["parallelism", {"single-gpu": "single-gpu", tensor: "tensor-parallel", pipeline: "pipeline-parallel", expert: "expert-parallel", context: "context-parallel"}],
   input_layout: ["input-layout", {dense: "dense-tokens", packed: "packed-tokens"}],
   embedding: ["embedding", {dense: "dense-embedding", vocab_parallel: "vocab-parallel-embedding"}],
@@ -62,6 +64,8 @@ const metrics = [
   ["total_throughput", "Total token rate", "tok/s", "Prompt and output tokens per second during server generation."],
   ["peak_memory", "Peak memory", "MiB", "Peak device memory allocation during generation, summed across active devices."],
   ["mean_memory", "Mean memory", "MiB", "Time-weighted device memory allocation sampled every 20 ms, summed across active devices."],
+  ["acceptance_rate", "Acceptance rate", "%", "Accepted draft tokens divided by proposed draft tokens during speculative decoding."],
+  ["tokens_per_step", "Tokens / step", "tok/step", "Mean emitted tokens per target decode forward step (1.0 in standard greedy decoding)."],
 ];
 const tailMetrics = [
   ["e2e_ms", "Browser run latency"], ["latency_ms", "Server request latency"], ["ttft_ms", "TTFT"],
@@ -175,7 +179,7 @@ function createPipeline() {
     pipelineRow(["output_projection", "residual_norm", "mlp"]),
     pipelineRow([["Residual add", "Pass to the next layer"]], false));
   const output = pipelineSection("output", "Token selection & streaming",
-    pipelineRow([["Final RMSNorm", "", "finalNorm"], "lm_head", ["Token selection", "Greedy argmax"]]),
+    pipelineRow([["Final RMSNorm", "", "finalNorm"], "lm_head", "decoding"]),
     pipelineRow([["Stop check", "EOS or output token limit"], ["Detokenize + stream", "Token IDs → visible text"]]),
     node("p", {id: "phaseOutput", class: "pipeline-phase-note"}));
   const pipeline = byId("pipeline");
@@ -283,7 +287,9 @@ function status(message, state = "") {
 
 function valueText(key, value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  const amount = key.endsWith("_memory") ? value / (1024 * 1024) : value;
+  const amount = key.endsWith("_memory")
+    ? value / (1024 * 1024)
+    : (key.endsWith("_rate") || key.endsWith("_ratio")) ? value * 100 : value;
   return decimal.format(amount);
 }
 
@@ -398,6 +404,7 @@ function unsupported(key, value) {
     if (key === "kv_cache" && value === "paged") return "PyTorch only";
     if (key === "weight_quantization" && value !== "none") return "PyTorch only";
     if (key === "kv_cache_quantization" && value === "int8") return "PyTorch only";
+    if (key === "decoding" && value !== "normal") return "PyTorch only";
     if (key === "rms_norm" && value === "compiled") return "PyTorch only";
     if (key === "residual_norm" && value === "fused") return "PyTorch only";
     if (key === "rope" && ["cached-fused", "cached-qk-fused"].includes(value)) return "PyTorch only";
@@ -406,6 +413,12 @@ function unsupported(key, value) {
   }
   if (key === "attention" && value === "flash" && server.cuda_devices === 0) return "CUDA only";
   if (key === "attention" && value === "flash-graph" && !server.flash_graph_available) return "Single CUDA device with FlashAttention 2";
+  if (key === "decoding" && ["draft", "medusa", "eagle"].includes(value) && server.draft_compatible === false) {
+    return "Launch with --draft-model";
+  }
+  if (key === "decoding" && value !== "normal" && ["inkling2_loop", "inkling2_loop_text"].includes(server.model_type)) {
+    return "Not supported on Inkling-2-Loop";
+  }
   if (key === "rope" && value === "cached-qk-fused" && server.qk_norm_compatible === false) return "Requires Q/K RMSNorm";
   if (key === "parallelism" && value === "expert" && server.expert_compatible === false) return "MoE checkpoint";
   if (key === "parallelism" && value === "pipeline" && (server.ranks !== 1 || server.cuda_devices < 2)) {
@@ -444,7 +457,7 @@ function settingsChanged(event) {
   const key = event.target.id;
   const graphSettings = {
     kv_cache: "contiguous", prefix: "none", weight_quantization: "none",
-    kv_cache_quantization: "none", parallelism: "single-gpu",
+    kv_cache_quantization: "none", decoding: "normal", parallelism: "single-gpu",
   };
   if (selects.attention.value === "flash-graph") {
     if (key === "attention") {
@@ -453,10 +466,21 @@ function settingsChanged(event) {
       selects.attention.value = "flash";
     }
   }
+  if (key === "decoding" && selects.decoding.value !== "normal") {
+    if (selects.attention.value === "flash-graph") selects.attention.value = "sdpa";
+    if (selects.decoding.value === "tree-speculation" && selects.attention.value === "flash") {
+      selects.attention.value = "sdpa";
+    }
+    if (selects.parallelism.value !== "single-gpu") selects.parallelism.value = "single-gpu";
+  }
+  if (key === "attention" && selects.attention.value === "flash" && selects.decoding.value === "tree-speculation") {
+    selects.decoding.value = "normal";
+  }
   if (key === "attention" && selects.attention.value === "paged") selects.kv_cache.value = "paged";
   if (key === "kv_cache" && selects.kv_cache.value === "contiguous" && selects.attention.value === "paged") {
     selects.attention.value = "standard";
   }
+  if (key === "parallelism" && selects.parallelism.value !== "single-gpu") selects.decoding.value = "normal";
   if (key === "parallelism" && selects.parallelism.value === "context") {
     selects.attention.value = "standard";
     selects.kv_cache.value = "contiguous";

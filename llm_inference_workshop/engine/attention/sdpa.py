@@ -2,11 +2,10 @@
 
 from typing import Optional
 
-import torch
 from torch import Tensor
 from torch.nn.functional import scaled_dot_product_attention
 
-from .standard import standard_attention
+from .standard import build_attention_mask, standard_attention
 
 try:
     from torch.nn.attention.bias import causal_lower_right
@@ -20,7 +19,7 @@ def sdpa_attention(
     attention_mask: Optional[Tensor], scale: float, metadata: object,
     sliding_window: Optional[int] = None, softcap: Optional[float] = None,
 ) -> Tensor:
-    """Compute grouped-query causal attention via PyTorch SDPA (or exact eager math when softcapped)."""
+    """Compute grouped-query causal/tree attention via PyTorch SDPA (or exact eager math when softcapped)."""
     if softcap is not None:
         return standard_attention(
             query, key, value, layer_idx=layer_idx, cache=cache, cache_position=cache_position,
@@ -36,13 +35,12 @@ def sdpa_attention(
     if attention_mask is not None and attention_mask.shape != (query.size(0), key_length):
         raise ValueError("attention_mask must cover every cached and current token")
 
-    if cache is not None:
-        key, value = cache.update(key, value, layer_idx)
-
-    query_len, key_len = query.size(-2), key.size(-2)
-    enable_gqa = query.size(1) != key.size(1)
-
-    if attention_mask is None and sliding_window is None:
+    tree_mask = getattr(metadata, "tree_mask", None)
+    if tree_mask is None and attention_mask is None and sliding_window is None:
+        if cache is not None:
+            key, value = cache.update(key, value, layer_idx)
+        query_len, key_len = query.size(-2), key.size(-2)
+        enable_gqa = query.size(1) != key.size(1)
         if query_len == 1:
             return scaled_dot_product_attention(
                 query, key, value, is_causal=False, scale=scale, enable_gqa=enable_gqa,
@@ -60,25 +58,26 @@ def sdpa_attention(
                 )
             except (RuntimeError, NotImplementedError, TypeError):
                 pass
-        query_slots = torch.arange(past_length, key_length, device=query.device)
-        key_slots = torch.arange(key_length, device=query.device)
-        causal_mask = key_slots <= query_slots[:, None]
+        allowed = build_attention_mask(
+            past_length=past_length, key_length=key_length, device=query.device, cache_position=cache_position,
+        )
         return scaled_dot_product_attention(
-            query, key, value, attn_mask=causal_mask, is_causal=False,
-            scale=scale, enable_gqa=enable_gqa,
+            query, key, value, attn_mask=allowed, is_causal=False, scale=scale, enable_gqa=enable_gqa,
         )
 
-    query_slots = torch.arange(past_length, key_length, device=query.device)
-    key_slots = torch.arange(key_length, device=query.device)
-    allowed = key_slots <= query_slots[:, None]
-    if sliding_window is not None:
-        if sliding_window < 1:
-            raise ValueError("sliding_window must be positive")
-        allowed = allowed & ((query_slots[:, None] - key_slots) < sliding_window)
+    allowed = build_attention_mask(
+        past_length=past_length,
+        key_length=key_length,
+        device=query.device,
+        cache_position=cache_position,
+        attention_mask=attention_mask,
+        sliding_window=sliding_window,
+        metadata=metadata,
+    )
+    if cache is not None:
+        key, value = cache.update(key, value, layer_idx)
+    enable_gqa = query.size(1) != key.size(1)
     if attention_mask is not None:
-        allowed = allowed & attention_mask[:, None, None, :].to(
-            device=query.device, dtype=torch.bool
-        )
         has_allowed = allowed.any(dim=-1, keepdim=True)
         safe_mask = allowed | ~has_allowed
         output = scaled_dot_product_attention(
