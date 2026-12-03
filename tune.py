@@ -25,6 +25,7 @@ PROMPTS = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("configs/qwen3.xml"))
+    parser.add_argument("--device", help="Override the XML inference device")
     parser.add_argument("--output-tokens", type=int, default=32)
     parser.add_argument("--screen-runs", type=int, default=2)
     parser.add_argument("--final-runs", type=int, default=7)
@@ -33,18 +34,26 @@ def main():
         parser.error("output tokens and run counts must be positive")
 
     import torch
+    from llm_inference_workshop.engine.attention import AttentionBackend
+    from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
+    from llm_inference_workshop.engine.attention.standard import standard_attention
     from llm_inference_workshop.engine.decoding.greedy import (
-        generation_device, greedy_tokens, load_model, validate_token_budget,
+        device_name, generation_device, greedy_tokens, load_model, synchronize_device, validate_token_budget,
     )
     from llm_inference_workshop.models.checkpoint import resolve_checkpoint
     from llm_inference_workshop.models.config import ModelConfig
     from llm_inference_workshop.utils.tokenizer import encode_chat_prompt, load_tokenizer
 
     base = read_config(args.config).engine
-    base.require_layer_runtime()
+    if args.device:
+        base = replace(base, device=args.device)
+    if base.attention in (AttentionBackend.STANDARD, AttentionBackend.SDPA):
+        replace(base, attention=AttentionBackend.STANDARD).require_layer_runtime()
+    else:
+        base.require_layer_runtime()
     device = generation_device(base.device)
-    if device.type != "cuda":
-        parser.error("this sweep is designed for a single CUDA device")
+    if device.type not in ("cuda", "mps"):
+        parser.error("this sweep is designed for a single CUDA or MPS device")
     path = resolve_checkpoint(base.model_id)
     config = ModelConfig.from_directory(path)
     tokenizer = load_tokenizer(base.model_id)
@@ -58,8 +67,10 @@ def main():
         for values in LAYER_CHOICES.values()
     ]
     baseline = tuple(values[0] for values in choices)
-    print(f"{base.model_id} | {torch.cuda.get_device_name(device)} | "
+    print(f"{base.model_id} | {device_name(device)} | "
           f"input tokens {[ids.size(1) for ids in prompts]} | {args.output_tokens} output tokens", flush=True)
+
+    attention_kernel = sdpa_attention if base.attention == AttentionBackend.SDPA else standard_attention
 
     def measure(values, runs):
         tags = dict(zip(LAYER_CHOICES, values))
@@ -67,12 +78,18 @@ def main():
         model = load_model(path, config, device, options)
 
         def generate(ids):
+            synchronize_device(device)
             start = perf_counter()
-            stream = greedy_tokens(model, ids, args.output_tokens, packed=options.input_layout == "packed")
+            stream = greedy_tokens(
+                model, ids, args.output_tokens,
+                packed=options.input_layout == "packed", attention_kernel=attention_kernel,
+            )
             next(stream)
+            synchronize_device(device)
             first = perf_counter() - start
             for _ in stream:
                 pass
+            synchronize_device(device)
             return first, perf_counter() - start
 
         with torch.inference_mode():

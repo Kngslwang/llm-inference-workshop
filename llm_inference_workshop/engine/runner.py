@@ -10,10 +10,12 @@ import torch.distributed as dist
 from .attention import AttentionBackend
 from .attention.flash import flash_attention
 from .attention.online import paged_attention
+from .attention.sdpa import sdpa_attention
 from .attention.standard import standard_attention
 from .compression.kv import QuantizedKVCache
 from .decoding.cuda_graph import GraphDecoder, load_flash_kv
-from .decoding.greedy import generation_device, load_model, validate_token_budget
+from .decoding.greedy import load_model, resolve_target_device, validate_token_budget
+from .mlx_backend import validate_mlx_options
 from .kv_cache import KVCacheAllocation
 from .kv_cache.contiguous import ContiguousKVCache
 from .kv_cache.paged import PagePool, PagedKVCache
@@ -79,6 +81,7 @@ class InferenceEngine:
 
         self.backends = {
             AttentionBackend.STANDARD: standard_attention,
+            AttentionBackend.SDPA: sdpa_attention,
             AttentionBackend.FLASH: flash_attention,
             AttentionBackend.FLASH_GRAPH: flash_attention,
             AttentionBackend.PAGED: paged_attention,
@@ -124,6 +127,10 @@ class InferenceEngine:
 
     @classmethod
     def validate(cls, options, device):
+        device_type = getattr(device, "type", str(device).split(":")[0])
+        if device_type == "mlx":
+            validate_mlx_options(options)
+            return
         parallel = ParallelismStrategy(options.parallelism)
         attention = AttentionBackend(options.attention)
         KVCacheAllocation(options.kv_cache)
@@ -131,7 +138,7 @@ class InferenceEngine:
         PrefixStrategy(options.prefix)
         if quant.weight_quantization not in (None, "int8") or quant.kv_cache_quantization not in (None, "int8"):
             raise ValueError("compression supports none and int8 for weights and KV independently")
-        if attention in (AttentionBackend.FLASH, AttentionBackend.FLASH_GRAPH) and device.type != "cuda":
+        if attention in (AttentionBackend.FLASH, AttentionBackend.FLASH_GRAPH) and device_type != "cuda":
             raise ValueError("FlashAttention requires a CUDA device")
         if attention is AttentionBackend.PAGED and options.kv_cache != KVCacheAllocation.PAGED:
             raise ValueError("paged attention requires paged KV allocation")
@@ -140,7 +147,7 @@ class InferenceEngine:
             if world < 2:
                 raise ValueError(f"{parallel.value} parallelism requires at least two torchrun ranks")
         if parallel is ParallelismStrategy.PIPELINE and (
-            world > 1 or device.type != "cuda" or torch.cuda.device_count() < 2
+            world > 1 or device_type != "cuda" or torch.cuda.device_count() < 2
         ):
             raise ValueError("pipeline placement requires one process and at least two visible CUDA GPUs")
         shard = cls.sharded_layers(options)
@@ -171,13 +178,18 @@ class InferenceEngine:
 
     @classmethod
     def from_pretrained(cls, options, *, device=None):
-        device = generation_device(options.device) if device is None else torch.device(device)
-        cls.validate(options, device)
+        target = resolve_target_device(options.device if device is None else device)
+        if getattr(target, "type", None) == "mlx":
+            cls.validate(options, target)
+            from .mlx_backend import MLXInferenceEngine
+
+            return MLXInferenceEngine.from_pretrained(options, device=target)
+        cls.validate(options, target)
         options = cls.effective_options(options)
         checkpoint = resolve_checkpoint(options.model_id)
         config = ModelConfig.from_directory(checkpoint)
-        model = load_model(checkpoint, config, device, options)
-        return cls(model, load_tokenizer(options.model_id), options, device)
+        model = load_model(checkpoint, config, target, options)
+        return cls(model, load_tokenizer(options.model_id), options, target)
 
     def submit(self, prompt, max_new_tokens):
         tokens = self.tokenizer(prompt, return_tensors="pt").input_ids
@@ -238,10 +250,13 @@ class InferenceEngine:
         decodes = [req for req in active if req.prefilled == len(req.prompt)]
         prefills = [req for req in active if req.prefilled < len(req.prompt)]
         budget = self.options.max_step_tokens - len(decodes)
-        tasks = [
-            (req, None if self.graph_decoder is not None else req.tokens.new_tensor([req.output[-1]]), 0)
-            for req in decodes
-        ]
+        if self.graph_decoder is not None or not decodes:
+            tasks = [(req, None, 0) for req in decodes]
+        else:
+            decode_tokens = torch.tensor(
+                [req.output[-1] for req in decodes], dtype=torch.long, device=self.device,
+            )
+            tasks = [(req, decode_tokens[index:index + 1], 0) for index, req in enumerate(decodes)]
         for index, req in enumerate(prefills):
             keep = len(prefills) - index - 1
             count = min(budget - keep, self.options.prefill_chunk_size, len(req.prompt) - req.prefilled)

@@ -8,7 +8,7 @@ from .parallel import (
     GatheredInputLinear, ParallelLMHead, QKVParallelLinear, RowParallelLinear,
     TensorParallel, VocabParallelEmbedding,
 )
-from .transformer import RMSNorm
+from .transformer import RMSNorm, _maybe_compile
 
 
 def _silu_and_mul(packed):
@@ -16,7 +16,7 @@ def _silu_and_mul(packed):
     return F.silu(gate) * up
 
 
-_compiled_silu_and_mul = torch.compile(_silu_and_mul, dynamic=True)
+_compiled_silu_and_mul = _maybe_compile(_silu_and_mul)
 
 
 class PackedSwiGLU(nn.Module):

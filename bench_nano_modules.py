@@ -391,6 +391,8 @@ def main():
     args = parser.parse_args()
     if args.warmup < 1 or args.runs < 1 or not args.model.is_dir():
         parser.error("use a local checkpoint directory and positive warmup and run counts")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable; Nano-vLLM and FlashAttention 2 require CUDA.")
 
     checkpoint = args.model.resolve()
     if args.on_workshop:
@@ -402,4 +404,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (RuntimeError, ValueError) as error:
+        raise SystemExit(f"bench_nano_modules.py: {error}")

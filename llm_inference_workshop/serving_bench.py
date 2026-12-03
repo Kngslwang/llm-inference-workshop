@@ -271,6 +271,8 @@ def launch(backend, args, engine, capacity):
         port = listener.getsockname()[1]
     if backend == "workshop":
         command = [sys.executable, "-m", "llm_inference_workshop.web", "--config", str(args.config)]
+        if getattr(args, "device", None):
+            command.extend(["--device", args.device])
     elif backend == "vllm":
         command = [args.vllm_python or sys.executable, "-m", "vllm.entrypoints.openai.api_server",
                    "--model", engine.model_id, "--host", "127.0.0.1"]

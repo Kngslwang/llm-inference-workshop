@@ -10,10 +10,24 @@ from ..engine.attention import QKVProjection
 from .projection import PackedQKVLinear
 
 
-def _rms_norm(hidden, weight, eps):
+def _rms_norm_math(hidden, weight, eps):
     fp32 = hidden.float()
     norm = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
     return weight * norm.to(hidden.dtype)
+
+
+_NATIVE_RMS_NORM = getattr(F, "rms_norm", None)
+
+
+def _rms_norm(hidden, weight, eps):
+    if _NATIVE_RMS_NORM is not None:
+        return _NATIVE_RMS_NORM(hidden, (hidden.size(-1),), weight, eps)
+    return _rms_norm_math(hidden, weight, eps)
+
+
+def _add_rms_norm_math(hidden, residual, weight, eps):
+    residual = hidden + residual
+    return _rms_norm_math(residual, weight, eps), residual
 
 
 def _add_rms_norm(hidden, residual, weight, eps):
@@ -21,8 +35,15 @@ def _add_rms_norm(hidden, residual, weight, eps):
     return _rms_norm(residual, weight, eps), residual
 
 
-_compiled_rms_norm = torch.compile(_rms_norm, dynamic=True)
-_compiled_add_rms_norm = torch.compile(_add_rms_norm, dynamic=True)
+def _maybe_compile(fn):
+    try:
+        return torch.compile(fn, dynamic=True)
+    except Exception:
+        return fn
+
+
+_compiled_rms_norm = _maybe_compile(_rms_norm_math)
+_compiled_add_rms_norm = _maybe_compile(_add_rms_norm_math)
 
 
 class RMSNorm(nn.Module):
@@ -88,16 +109,20 @@ def apply_rotary(hidden, position_embeddings):
     return hidden * cosine.unsqueeze(1) + rotated * sine.unsqueeze(1)
 
 
-@torch.compile(dynamic=True)
-def _compiled_rotary_pair(query, key, position_embeddings):
+def _rotary_pair(query, key, position_embeddings):
     return apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
 
 
-@torch.compile(dynamic=True)
-def _compiled_norm_rotary_pair(query, key, position_embeddings, q_weight, k_weight, q_eps, k_eps):
-    query = _rms_norm(query, q_weight, q_eps)
-    key = _rms_norm(key, k_weight, k_eps)
+_compiled_rotary_pair = _maybe_compile(_rotary_pair)
+
+
+def _norm_rotary_pair(query, key, position_embeddings, q_weight, k_weight, q_eps, k_eps):
+    query = _rms_norm_math(query, q_weight, q_eps)
+    key = _rms_norm_math(key, k_weight, k_eps)
     return apply_rotary(query, position_embeddings), apply_rotary(key, position_embeddings)
+
+
+_compiled_norm_rotary_pair = _maybe_compile(_norm_rotary_pair)
 
 
 class GatedMLP(nn.Module):

@@ -1,8 +1,12 @@
 """CUDA FlashAttention selected explicitly through PyTorch SDPA."""
 
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.attention.bias import causal_lower_right
 from torch.nn.functional import scaled_dot_product_attention
+
+try:
+    from torch.nn.attention.bias import causal_lower_right
+except ImportError:
+    causal_lower_right = None
 
 
 def flash_attention(query, key, value, *, layer_idx, cache, cache_position,
@@ -14,6 +18,8 @@ def flash_attention(query, key, value, *, layer_idx, cache, cache_position,
     query_len, key_len = query.size(-2), key.size(-2)
     bias = None
     if 1 < query_len < key_len:
+        if causal_lower_right is None:
+            raise RuntimeError("PyTorch causal_lower_right bias is required for chunked FlashAttention")
         bias = causal_lower_right(query_len, key_len)
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         return scaled_dot_product_attention(

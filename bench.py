@@ -11,7 +11,7 @@ from xml.etree import ElementTree
 from llm_inference_workshop import EngineConfig
 from llm_inference_workshop.cli import read_config
 from llm_inference_workshop.config import LAYER_CHOICES
-from llm_inference_workshop.engine.attention import QKVProjection
+from llm_inference_workshop.engine.attention import AttentionBackend, QKVProjection
 from llm_inference_workshop.metrics import generation_metrics, percentile
 
 
@@ -29,11 +29,15 @@ def positive_ms(value: str) -> float:
     return number
 
 
-def time_generation(generate, device, distributed, torch, input_tokens):
+def time_generation(generate, device, distributed, torch, input_tokens, *, synchronize=None):
     if distributed:
         torch.distributed.barrier()
+    if synchronize is not None:
+        synchronize(device)
     start = perf_counter()
     offsets = [(perf_counter() - start) * 1000 for _ in generate()]
+    if synchronize is not None:
+        synchronize(device)
     elapsed = (perf_counter() - start) * 1000
     if distributed:
         metrics = torch.tensor([elapsed, *offsets], device=device, dtype=torch.float64)
@@ -93,19 +97,108 @@ def benchmark_cases(args, engine, distributed):
     return [(QKVProjection(choice).value, replace(engine, qkv_projection=choice)) for choice in choices]
 
 
-def compare(args, request, device) -> None:
-    import torch
-
-    from llm_inference_workshop.engine.decoding.greedy import (
-        greedy_batch, greedy_tokens, load_model, validate_token_budget,
-    )
-    from llm_inference_workshop.engine.parallelism.runtime import is_primary
+def _compare_mlx(args, request, device) -> None:
+    from llm_inference_workshop.engine.mlx_backend import MLXInferenceEngine, validate_mlx_options
+    from llm_inference_workshop.engine.parallelism.runtime import device_name, synchronize_device
     from llm_inference_workshop.models.checkpoint import resolve_checkpoint
     from llm_inference_workshop.models.config import ModelConfig
     from llm_inference_workshop.utils.tokenizer import load_tokenizer
 
     engine = request.engine
-    engine.require_layer_runtime()
+    validate_mlx_options(engine)
+    output_tokens = args.output_tokens or request.max_new_tokens
+    checkpoint = resolve_checkpoint(engine.model_id)
+    config = ModelConfig.from_directory(checkpoint)
+    tokenizer = load_tokenizer(engine.model_id)
+    prompts = [args.prompt, *args.extra_prompt]
+    raw_sequences = []
+    for prompt in prompts:
+        encoded = tokenizer(prompt)
+        ids = encoded.input_ids if hasattr(encoded, "input_ids") else encoded["input_ids"]
+        if not ids:
+            raise ValueError("the prompt did not produce any tokens")
+        if len(ids) + output_tokens > config.max_position_embeddings:
+            raise ValueError("prompt and requested completion exceed the model context length")
+        raw_sequences.append(list(ids))
+
+    cases = benchmark_cases(args, engine, distributed=False)
+    for _, options in cases:
+        validate_mlx_options(options, model_type=config.model_type)
+
+    input_tokens = sum(len(seq) for seq in raw_sequences)
+    targets = {
+        key: value for key, value in (
+            ("ttft_ms", args.slo_ttft_ms), ("tpot_ms", args.slo_tpot_ms),
+            ("latency_ms", args.slo_latency_ms),
+        ) if value is not None
+    }
+    hardware = device_name(device)
+    lengths = ", ".join(str(len(seq)) for seq in raw_sequences)
+    print(f"{engine.model_id} | 1 × {hardware} | input lengths [{lengths}] | "
+          f"{output_tokens} output tokens/request | {args.runs} timed runs", flush=True)
+    print(f"{'Selection':<35} {'TTFT (ms)':>11} {'TPOT (ms)':>11} "
+          f"{'Total (ms)':>12} {'Output tok/s':>14}", flush=True)
+
+    for name, options in cases:
+        with MLXInferenceEngine.from_pretrained(
+            options, device=device, checkpoint=checkpoint, config=config, tokenizer=tokenizer,
+        ) as runner:
+            def run_once():
+                req_ids = [
+                    runner.submit_tokens(seq, output_tokens, ignore_eos=True)
+                    for seq in raw_sequences
+                ]
+                per_req = {rid: [] for rid in req_ids}
+                synchronize_device(device)
+                start = perf_counter()
+                while runner.has_work:
+                    events = runner.step()
+                    now = (perf_counter() - start) * 1000
+                    for ev in events:
+                        if ev.token_id is not None:
+                            per_req[ev.request_id].append(now)
+                synchronize_device(device)
+                elapsed = (perf_counter() - start) * 1000
+                offsets = per_req[req_ids[0]]
+                return generation_metrics(elapsed, offsets, input_tokens)
+
+            for _ in range(args.warmup):
+                run_once()
+            samples = [run_once() for _ in range(args.runs)]
+
+        ttft = median(item["ttft_ms"] for item in samples)
+        total = median(item["latency_ms"] for item in samples)
+        throughput = len(raw_sequences) * median(item["throughput"] for item in samples)
+        tpot = "n/a"
+        if output_tokens > 1:
+            tpot = f"{median(item['tpot_ms'] for item in samples):.2f}"
+        print(f"{name:<35} {ttft:>11.2f} {tpot:>11} {total:>12.2f} {throughput:>14.2f}", flush=True)
+        if args.detailed or targets:
+            print_distribution(samples, len(raw_sequences), input_tokens, output_tokens, targets)
+
+
+def compare(args, request, device) -> None:
+    if getattr(device, "type", None) == "mlx":
+        _compare_mlx(args, request, device)
+        return
+
+    import torch
+
+    from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
+    from llm_inference_workshop.engine.attention.standard import standard_attention
+    from llm_inference_workshop.engine.decoding.greedy import (
+        greedy_batch, greedy_tokens, load_model, validate_token_budget,
+    )
+    from llm_inference_workshop.engine.parallelism.runtime import device_name, is_primary, synchronize_device
+    from llm_inference_workshop.models.checkpoint import resolve_checkpoint
+    from llm_inference_workshop.models.config import ModelConfig
+    from llm_inference_workshop.utils.tokenizer import load_tokenizer
+
+    engine = request.engine
+    if engine.attention in (AttentionBackend.STANDARD, AttentionBackend.SDPA):
+        replace(engine, attention=AttentionBackend.STANDARD).require_layer_runtime()
+    else:
+        engine.require_layer_runtime()
     output_tokens = args.output_tokens or request.max_new_tokens
     checkpoint = resolve_checkpoint(engine.model_id)
     config = ModelConfig.from_directory(checkpoint)
@@ -129,7 +222,7 @@ def compare(args, request, device) -> None:
         ) if value is not None
     }
 
-    hardware = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    hardware = device_name(device)
     if is_primary():
         world_size = torch.distributed.get_world_size() if distributed else 1
         lengths = ", ".join(str(tokens.numel()) for tokens in sequences)
@@ -141,18 +234,27 @@ def compare(args, request, device) -> None:
               f"{'Total (ms)':>12} {'Output tok/s':>14}", flush=True)
     for name, options in cases:
         model = load_model(checkpoint, config, device, options)
+        attention_kernel = (
+            sdpa_attention if options.attention == AttentionBackend.SDPA else standard_attention
+        )
 
         def generate():
             packed = options.input_layout == "packed"
             if len(sequences) == 1:
-                return greedy_tokens(model, sequences[0].unsqueeze(0), output_tokens, packed=packed)
-            return greedy_batch(model, sequences, output_tokens, packed=packed, pad_id=pad_id)
+                return greedy_tokens(
+                    model, sequences[0].unsqueeze(0), output_tokens,
+                    packed=packed, attention_kernel=attention_kernel,
+                )
+            return greedy_batch(
+                model, sequences, output_tokens,
+                packed=packed, pad_id=pad_id, attention_kernel=attention_kernel,
+            )
 
         with torch.inference_mode():
             for _ in range(args.warmup):
-                time_generation(generate, device, distributed, torch, input_tokens)
+                time_generation(generate, device, distributed, torch, input_tokens, synchronize=synchronize_device)
             samples = [
-                time_generation(generate, device, distributed, torch, input_tokens)
+                time_generation(generate, device, distributed, torch, input_tokens, synchronize=synchronize_device)
                 for _ in range(args.runs)
             ]
         del model
@@ -172,6 +274,7 @@ def compare(args, request, device) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="XML config for timed generation")
+    parser.add_argument("--device", help="Override the XML inference device")
     parser.add_argument("--prompt", help="Prompt to tokenize and benchmark")
     parser.add_argument("--extra-prompt", action="append", default=[],
                         help="Add a request to the timed batch. Repeat for unequal prompt lengths.")
@@ -232,10 +335,15 @@ def main() -> None:
         if args.match_capacity and not args.launch_defaults:
             parser.error("--match-capacity requires --launch-defaults")
         args.config = args.config or Path("configs/qwen3-graph-matched.xml" if args.match_capacity else "configs/qwen3.xml")
+        if args.device is not None and not args.launch_defaults:
+            parser.error("--device with --compare-serving requires --launch-defaults")
         try:
             from llm_inference_workshop.serving_bench import compare_serving
 
-            compare_serving(args, read_config(args.config))
+            request = read_config(args.config)
+            if args.device is not None:
+                request = replace(request, engine=replace(request.engine, device=args.device))
+            compare_serving(args, request)
         except (ImportError, OSError, ElementTree.ParseError, ValueError, RuntimeError) as error:
             parser.exit(1, f"bench.py: {error}\n")
         return
@@ -253,13 +361,15 @@ def main() -> None:
             from llm_inference_workshop.engine.parallelism.runtime import inference_device
 
             request = read_config(args.config)
+            if args.device is not None:
+                request = replace(request, engine=replace(request.engine, device=args.device))
             with inference_device(request.engine.device) as device:
                 compare(args, request, device)
         except (ImportError, OSError, ElementTree.ParseError, ValueError, RuntimeError) as error:
             parser.exit(1, f"bench.py: {error}\n")
         return
     if (args.prompt is not None or args.extra_prompt or args.qkv_projection or args.ablate_layer
-            or args.detailed or args.slo_ttft_ms or args.slo_tpot_ms or args.slo_latency_ms):
+            or args.device is not None or args.detailed or args.slo_ttft_ms or args.slo_tpot_ms or args.slo_latency_ms):
         parser.error("timed benchmark options require --config")
     config = EngineConfig()
     print(f"Benchmark preview for {config.model_id} on {config.device}")

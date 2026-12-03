@@ -90,6 +90,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="llm-inference-workshop", description=__doc__)
     parser.add_argument("--config", required=True, type=Path, help="Path to an XML config")
     parser.add_argument("--prompt", required=True, action="append", help="Text to complete; repeat to batch")
+    parser.add_argument("--device", help="Override the XML inference device")
     parser.add_argument("--out", default="-", help="Output file, or '-' or empty for stdout")
     parser.add_argument("--rope", choices=LAYER_CHOICES["rope"], help="Override the XML RoPE implementation")
     parser.add_argument("--graph-scope", choices=ENGINE_CHOICES["graph_scope"], help="Override the XML CUDA graph scope")
@@ -99,8 +100,12 @@ def main(argv=None) -> int:
         parser.error("each --prompt must contain text")
     try:
         request = read_config(args.config)
-        engine = replace(request.engine, rope=args.rope or request.engine.rope,
-                         graph_scope=args.graph_scope or request.engine.graph_scope)
+        engine = replace(
+            request.engine,
+            device=args.device or request.engine.device,
+            rope=args.rope or request.engine.rope,
+            graph_scope=args.graph_scope or request.engine.graph_scope,
+        )
     except (OSError, ElementTree.ParseError, ValueError) as error:
         parser.error(f"{args.config}: {error}")
 

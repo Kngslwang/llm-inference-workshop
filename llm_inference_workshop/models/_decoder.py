@@ -179,6 +179,28 @@ class DecoderForCausalLM(DecoderModule):
         lengths = tuple(tokens.numel() for tokens in sequences)
         width = max(lengths)
         device = sequences[0].device
+        if width == 1 and min(lengths) == 1:
+            input_ids = torch.stack(sequences)
+            positions = torch.tensor(
+                [cache.get_seq_length() for cache in past_key_values], device=device, dtype=torch.long,
+            ).unsqueeze(1)
+
+            def attend_decode(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
+                return torch.cat([
+                    attention_kernel(
+                        query[index:index + 1], key[index:index + 1], value[index:index + 1],
+                        layer_idx=layer_idx, cache=seq_cache, cache_position=cache_position[index],
+                        scale=scale, attention_mask=None, metadata=None,
+                    )
+                    for index, seq_cache in enumerate(cache)
+                ], dim=0)
+
+            output = self.model(
+                input_ids, past_key_values=past_key_values, position_ids=positions,
+                cache_position=positions, attention_kernel=attend_decode, use_cache=True,
+            )
+            return CausalLMOutput(self.compute_logits(output.last_hidden_state), past_key_values)
+
         input_ids = torch.stack([
             torch.nn.functional.pad(tokens, (0, width - length))
             for tokens, length in zip(sequences, lengths)
@@ -223,20 +245,29 @@ class DecoderForCausalLM(DecoderModule):
 
         input_ids = torch.cat(sequences).unsqueeze(0)
         device = input_ids.device
-        positions = []
-        last_indices = []
-        end = 0
-        for length, cache in zip(lengths, caches):
-            start = cache.get_seq_length()
-            positions.append(torch.arange(start, start + length, device=device))
-            end += length
-            last_indices.append(end - 1)
-        position_ids = torch.cat(positions)
+        all_ones = all(length == 1 for length in lengths)
+        if all_ones:
+            position_ids = torch.tensor(
+                [cache.get_seq_length() for cache in caches], device=device, dtype=torch.long,
+            )
+            last_indices = None
+        else:
+            positions = []
+            last_indices = []
+            end = 0
+            for length, cache in zip(lengths, caches):
+                start = cache.get_seq_length()
+                positions.append(torch.arange(start, start + length, device=device))
+                end += length
+                last_indices.append(end - 1)
+            position_ids = torch.cat(positions)
+
+        split_size = 1 if all_ones else lengths
 
         def attend(query, key, value, *, layer_idx, cache, cache_position, scale, **kwargs):
             parts = zip(
-                query.split(lengths, dim=-2), key.split(lengths, dim=-2),
-                value.split(lengths, dim=-2), cache, cache_position.split(lengths),
+                query.split(split_size, dim=-2), key.split(split_size, dim=-2),
+                value.split(split_size, dim=-2), cache, cache_position.split(split_size),
             )
             return torch.cat([
                 attention_kernel(q, k, v, layer_idx=layer_idx, cache=seq_cache,
@@ -249,8 +280,11 @@ class DecoderForCausalLM(DecoderModule):
             input_ids, past_key_values=caches, use_cache=True, cache_position=position_ids,
             attention_kernel=attend,
         )
-        indices = torch.tensor(last_indices, device=output.last_hidden_state.device)
-        hidden = output.last_hidden_state[0].index_select(0, indices).unsqueeze(1)
+        if all_ones:
+            hidden = output.last_hidden_state[0].unsqueeze(1)
+        else:
+            indices = torch.tensor(last_indices, device=output.last_hidden_state.device)
+            hidden = output.last_hidden_state[0].index_select(0, indices).unsqueeze(1)
         return CausalLMOutput(logits=self.compute_logits(hidden), past_key_values=caches)
 
     def forward(self, input_ids, *, logits_to_keep: int = 0, **model_kwargs):

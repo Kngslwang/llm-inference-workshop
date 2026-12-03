@@ -99,6 +99,25 @@ one linear call per layer and splits its output into Q, K, and V. The
 separate version makes three calls. To continue the tutorial, use the
 same command with `--selection 'eager-rms:rms_norm=eager'` and see how
 much compilation contributes. [Packed projection](llm_inference_workshop/layers/projection.py#L11) ·
-[RMSNorm implementation](llm_inference_workshop/layers/transformer.py#L28)
+[RMSNorm implementation](llm_inference_workshop/layers/transformer.py#L22)
+
+### 4. Run on Apple Silicon / Mac (MPS, MLX, and CPU)
+
+On Apple Silicon Macs, install the inference stack plus optional native MLX
+dependencies:
+
+```bash
+python -m pip install -e '.[inference,mlx]'
+```
+
+Use the included presets with PyTorch SDPA (`sdpa`), Apple MLX (`mlx`), or CPU:
+
+- [MPS preset](configs/qwen3-mps.xml) (PyTorch Metal via `sdpa` attention)
+- [MLX preset](configs/qwen3-mlx.xml) (native Apple Silicon MLX backend)
+- [CPU preset](configs/qwen3-cpu.xml) (PyTorch CPU with `sdpa` attention)
+
+Pass `--device` (`cuda`, `mps`, `mlx`, `cpu`, or `auto`) to
+`llm-inference-workshop`, `python -m llm_inference_workshop.web`, `bench.py`,
+or `tune.py` to override the XML device selection.
 
 [MIT license](LICENSE) · [Third-party notices](NOTICE.md)

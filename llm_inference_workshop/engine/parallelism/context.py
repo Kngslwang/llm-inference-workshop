@@ -43,6 +43,10 @@ class ContextKVCache(ContiguousKVCache):
         child._layers = dict(self._layers)
         child.lengths = dict(self.lengths)
         child.truncate(length)
+        if length > 0:
+            shared = set(child._layers.keys())
+            self._shared.update(shared)
+            child._shared.update(shared)
         return child
 
     def close(self):

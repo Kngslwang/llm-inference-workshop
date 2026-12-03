@@ -12,7 +12,13 @@ import torch.distributed as dist
 from ..config import ENGINE_CHOICES, LAYER_CHOICES
 from ..engine.attention import AttentionBackend, QKVProjection
 from ..engine.decoding.cuda_graph import load_flash_kv
-from ..engine.decoding.greedy import load_model, validate_token_budget
+from ..engine.decoding.greedy import (
+    device_name,
+    load_model,
+    mlx_is_available,
+    mps_is_available,
+    validate_token_budget,
+)
 from ..engine.runner import InferenceEngine, PARALLEL_LAYER_VALUES
 from ..metrics import generation_metrics, percentile
 from ..models import QWEN3_0_6B
@@ -43,13 +49,31 @@ class GpuMemory:
     """Measure peak allocated bytes and sample mean allocated bytes over time."""
 
     def __init__(self, devices):
-        self.devices = tuple(device for device in dict.fromkeys(devices) if device.type == "cuda")
+        self.devices = tuple(
+            device for device in dict.fromkeys(devices)
+            if getattr(device, "type", "") in ("cuda", "mps", "mlx")
+        )
+        self.cuda_devices = tuple(device for device in self.devices if device.type == "cuda")
+        self.has_mps = any(device.type == "mps" for device in self.devices)
+        self.has_mlx = any(device.type == "mlx" for device in self.devices)
         self.samples = []
         self.stop = Event()
         self.thread = None
+        self.peak = None
+        self.mean = None
+
+    def _allocated_bytes(self):
+        total = sum(torch.cuda.memory_allocated(device) for device in self.cuda_devices)
+        if self.has_mps:
+            total += torch.mps.current_allocated_memory()
+        if self.has_mlx:
+            import mlx.core as mx
+
+            total += mx.get_active_memory()
+        return total
 
     def sample(self):
-        self.samples.append((perf_counter(), sum(torch.cuda.memory_allocated(device) for device in self.devices)))
+        self.samples.append((perf_counter(), self._allocated_bytes()))
 
     def collect(self):
         while not self.stop.wait(0.02):
@@ -57,8 +81,13 @@ class GpuMemory:
 
     def __enter__(self):
         if self.devices:
-            for device in self.devices:
+            for device in self.cuda_devices:
                 torch.cuda.reset_peak_memory_stats(device)
+            if self.has_mlx:
+                import mlx.core as mx
+
+                if hasattr(mx, "reset_peak_memory"):
+                    mx.reset_peak_memory()
             self.sample()
             self.thread = Thread(target=self.collect, daemon=True)
             self.thread.start()
@@ -68,7 +97,17 @@ class GpuMemory:
         if self.thread is not None:
             self.stop.set()
             self.thread.join()
-            self.peak = sum(torch.cuda.max_memory_allocated(device) for device in self.devices)
+            if self.cuda_devices:
+                self.peak = sum(torch.cuda.max_memory_allocated(device) for device in self.cuda_devices)
+            elif self.has_mps:
+                self.peak = max((used for _, used in self.samples), default=0)
+            elif self.has_mlx:
+                import mlx.core as mx
+
+                if hasattr(mx, "get_peak_memory"):
+                    self.peak = mx.get_peak_memory()
+                else:
+                    self.peak = max((used for _, used in self.samples), default=0)
             start = self.samples[0][0]
             end = perf_counter()
             allocation_time = sum(
@@ -84,7 +123,9 @@ class InferenceService:
     def __init__(self, engine, device, *, default_max_new_tokens=64, optimized_defaults=False):
         self.device = device
         self.cuda_devices = torch.cuda.device_count() if self.device.type == "cuda" else 0
-        self.hardware = torch.cuda.get_device_name(self.device) if self.cuda_devices else "CPU"
+        self.mps_available = mps_is_available()
+        self.mlx_available = mlx_is_available()
+        self.hardware = device_name(self.device)
         self.ranks = dist.get_world_size() if dist.is_initialized() else 1
         self.flash_graph_available = False
         if self.device.type == "cuda" and self.ranks == 1:
@@ -123,8 +164,11 @@ class InferenceService:
         return {
             "model": self.engine.model_id,
             "device": self.hardware,
+            "device_type": self.device.type,
             "ranks": self.ranks,
             "cuda_devices": self.cuda_devices,
+            "mps_available": self.mps_available,
+            "mlx_available": self.mlx_available,
             "flash_graph_available": self.flash_graph_available,
             "qk_norm_compatible": (
                 self.config.model_type in ("qwen3", "qwen3_moe") if self.config is not None
@@ -233,10 +277,31 @@ class InferenceService:
             self.model_key = None
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
-            self.model = load_model(self.checkpoint, self.config, self.device, options)
+            elif self.device.type == "mps":
+                torch.mps.empty_cache()
+            elif self.device.type == "mlx":
+                import mlx.core as mx
+
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+            if self.device.type == "mlx":
+                from ..engine.mlx_backend import MLXInferenceEngine
+
+                self.runner = MLXInferenceEngine.from_pretrained(
+                    options, device=self.device, checkpoint=self.checkpoint,
+                    config=self.config, tokenizer=self.tokenizer,
+                )
+                self.model = self.runner.model
+            else:
+                self.model = load_model(self.checkpoint, self.config, self.device, options)
             self.model_key = key
         if self.runner is None:
-            self.runner = InferenceEngine(self.model, self.tokenizer, options, self.device)
+            if self.device.type == "mlx":
+                from ..engine.mlx_backend import MLXInferenceEngine
+
+                self.runner = MLXInferenceEngine(self.model, self.tokenizer, options, self.device)
+            else:
+                self.runner = InferenceEngine(self.model, self.tokenizer, options, self.device)
         for index, ids in enumerate(token_rows):
             request_id = self.runner.submit_tokens(
                 ids, job["max_new_tokens"], ignore_eos=job.get("ignore_eos", False),
@@ -270,7 +335,7 @@ class InferenceService:
     def generate(self, limit, ordered, runs, parallel, reloaded, emit):
         emit({"type": "status", "message": "Generating…"})
         primary = not parallel or dist.get_rank() == 0
-        devices = self.model.model.pipeline_devices or (self.device,)
+        devices = (self.device,) if self.device.type == "mlx" else (self.model.model.pipeline_devices or (self.device,))
         with torch.inference_mode(), GpuMemory(devices) as memory:
             start = perf_counter()
             while self.runner.has_work:
@@ -294,7 +359,7 @@ class InferenceService:
             elapsed = (perf_counter() - start) * 1000
 
         peak = mean_memory = None
-        if self.device.type == "cuda":
+        if self.device.type in ("cuda", "mps", "mlx"):
             peak, mean_memory = memory.peak, memory.mean
         if parallel:
             values = [elapsed]

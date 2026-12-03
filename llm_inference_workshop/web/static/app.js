@@ -5,7 +5,7 @@ const engineFields = {
   scheduler: ["Scheduler", {static: "Static batching", continuous: "Continuous batching", "cache-aware": "Cache-aware batching"}],
   kv_cache: ["KV allocation", {contiguous: "Contiguous", paged: "Paged"}],
   prefix: ["Prefix reuse", {none: "No reuse", apc: "Hash-based APC", radix: "Radix tree"}],
-  attention: ["Attention backend", {standard: "Standard", flash: "CUDA FlashAttention", "flash-graph": "FlashAttention + CUDA graphs", paged: "Blockwise paged"}],
+  attention: ["Attention backend", {standard: "Standard", sdpa: "PyTorch SDPA", flash: "CUDA FlashAttention", "flash-graph": "FlashAttention + CUDA graphs", paged: "Blockwise paged"}],
   graph_scope: ["CUDA graph scope", {decoder: "Decoder forward", greedy: "Decoder + LM head + greedy selection"}],
   weight_quantization: ["Weight compression", {none: "Original precision", int8: "INT8 weights"}],
   kv_cache_quantization: ["KV compression", {none: "Original precision", int8: "INT8 KV cache"}],
@@ -27,7 +27,7 @@ const tutorials = {
   scheduler: ["scheduler", {static: "static-batching", continuous: "continuous-batching", "cache-aware": "cache-aware-batching"}],
   kv_cache: ["kv-cache", {contiguous: "contiguous-allocation", paged: "paged-allocation"}],
   prefix: ["prefix-reuse", {none: "no-reuse", apc: "hash-based-apc", radix: "radix-tree"}],
-  attention: ["attention", {standard: "standard-attention", flash: "flash-attention", "flash-graph": "flash-attention-with-cuda-graphs", paged: "paged-attention"}],
+  attention: ["attention", {standard: "standard-attention", sdpa: "sdpa-attention", flash: "flash-attention", "flash-graph": "flash-attention-with-cuda-graphs", paged: "paged-attention"}],
   graph_scope: ["cuda-graph-scope", {decoder: "decoder-forward", greedy: "decoder-with-lm-head-and-greedy-selection"}],
   weight_quantization: ["weight-quantization", {none: "original-precision", int8: "int8-weights"}],
   kv_cache_quantization: ["kv-cache-quantization", {none: "original-precision", int8: "int8-kv-cache"}],
@@ -60,8 +60,8 @@ const metrics = [
   ["output_tokens", "Output tokens", "tokens", "Number of generated output tokens, excluding the stop token."],
   ["latency_ms", "Server latency", "ms", "Server generation time, excluding checkpoint loading and tokenization."],
   ["total_throughput", "Total token rate", "tok/s", "Prompt and output tokens per second during server generation."],
-  ["peak_memory", "Peak memory", "MiB", "Peak PyTorch CUDA allocation during generation, summed across active devices."],
-  ["mean_memory", "Mean memory", "MiB", "Time-weighted PyTorch CUDA allocation sampled every 20 ms, summed across active devices."],
+  ["peak_memory", "Peak memory", "MiB", "Peak device memory allocation during generation, summed across active devices."],
+  ["mean_memory", "Mean memory", "MiB", "Time-weighted device memory allocation sampled every 20 ms, summed across active devices."],
 ];
 const tailMetrics = [
   ["e2e_ms", "Browser run latency"], ["latency_ms", "Server request latency"], ["ttft_ms", "TTFT"],
@@ -392,6 +392,18 @@ function reset() {
 }
 
 function unsupported(key, value) {
+  if (server.device_type === "mlx") {
+    if (key === "attention" && ["flash", "flash-graph", "paged"].includes(value)) return "PyTorch only";
+    if (key === "graph_scope" && value === "greedy") return "PyTorch only";
+    if (key === "kv_cache" && value === "paged") return "PyTorch only";
+    if (key === "weight_quantization" && value === "int8") return "PyTorch only";
+    if (key === "kv_cache_quantization" && value === "int8") return "PyTorch only";
+    if (key === "rms_norm" && value === "compiled") return "PyTorch only";
+    if (key === "residual_norm" && value === "fused") return "PyTorch only";
+    if (key === "rope" && ["cached-fused", "cached-qk-fused"].includes(value)) return "PyTorch only";
+    if (key === "parallelism" && value !== "single-gpu") return "PyTorch only";
+    if (server.parallel_values.includes(value)) return "PyTorch only";
+  }
   if (key === "attention" && value === "flash" && server.cuda_devices === 0) return "CUDA only";
   if (key === "attention" && value === "flash-graph" && !server.flash_graph_available) return "Single CUDA device with FlashAttention 2";
   if (key === "rope" && value === "cached-qk-fused" && server.qk_norm_compatible === false) return "Requires Q/K RMSNorm";
@@ -518,7 +530,13 @@ async function connect() {
   byId("deviceHint").textContent = server.ranks < 2
     ? "Tensor-sharded layers require a multi-rank launch."
     : "Parallel choices use " + server.ranks + " ranks.";
-  if (server.device === "CPU") byId("deviceHint").textContent += " GPU memory metrics are unavailable on CPU.";
+  if (server.device_type === "cpu" || (!server.device_type && server.device === "CPU")) {
+    byId("deviceHint").textContent += " GPU memory metrics are unavailable on CPU.";
+  } else if (server.device_type === "mps") {
+    byId("deviceHint").textContent += " Running on Apple Metal via PyTorch MPS (sampled memory telemetry).";
+  } else if (server.device_type === "mlx") {
+    byId("deviceHint").textContent += " Running natively on Apple Silicon via MLX.";
+  }
   byId("resetButton").disabled = false;
   byId("runButton").disabled = false;
   updatePromptControls();

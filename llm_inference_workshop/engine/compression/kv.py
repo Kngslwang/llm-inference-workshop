@@ -17,25 +17,79 @@ def dequantize(data, scale, dtype):
 
 class QuantizedKVCache(ContiguousKVCache):
     def update(self, key, value, layer_idx):
+        if key.size(-2) == 0:
+            if layer_idx in self._layers:
+                parts = self._layers[layer_idx]
+                return dequantize(*parts[:2], key.dtype), dequantize(*parts[2:], value.dtype)
+            return key, value
         key_data, key_scale = quantize(key)
         value_data, value_scale = quantize(value)
+        incoming = (key_data, key_scale, value_data, value_scale)
         previous = self._layers.get(layer_idx)
-        parts = (key_data, key_scale, value_data, value_scale)
-        if previous is not None:
-            parts = tuple(torch.cat((old, new), dim=-2) for old, new in zip(previous, parts))
+        past = 0 if previous is None else previous[0].size(-2)
+        end = past + key.size(-2)
+        buf = self._buffers.get(layer_idx)
+        shape_ok = (
+            previous is not None
+            and buf is not None
+            and len(buf) == 4
+            and all(
+                prev_part.shape[:-2] == new_part.shape[:-2]
+                and prev_part.size(-1) == new_part.size(-1)
+                and prev_part.dtype == new_part.dtype
+                and prev_part.device == new_part.device
+                for prev_part, new_part in zip(previous, incoming)
+            )
+        )
+        can_reuse = (
+            layer_idx not in self._shared
+            and shape_ok
+            and all(
+                prev_part.untyped_storage().data_ptr() == buf_part.untyped_storage().data_ptr()
+                for prev_part, buf_part in zip(previous, buf)
+            )
+            and end <= buf[0].size(-2)
+        )
+        if can_reuse:
+            buf_parts = buf
+        else:
+            prev_cap = buf[0].size(-2) if shape_ok else 0
+            target_cap = prev_cap * 2 if end > prev_cap else prev_cap
+            capacity = max(end, target_cap, 64)
+            buf_parts = tuple(
+                torch.empty((*part.shape[:-2], capacity, part.size(-1)), dtype=part.dtype, device=part.device)
+                for part in incoming
+            )
+            if previous is not None and past > 0:
+                for dst, src in zip(buf_parts, previous):
+                    dst[..., :past, :].copy_(src)
+            self._buffers[layer_idx] = buf_parts
+            self._shared.discard(layer_idx)
+        for dst, src in zip(buf_parts, incoming):
+            dst[..., past:end, :].copy_(src)
+        parts = tuple(dst[..., :end, :] for dst in buf_parts)
         self._layers[layer_idx] = parts
         return dequantize(*parts[:2], key.dtype), dequantize(*parts[2:], value.dtype)
 
     def truncate(self, length):
-        if not 0 <= length <= min((pieces[0].size(-2) for pieces in self._layers.values()), default=0):
+        if length < 0 or any(length > pieces[0].size(-2) for pieces in self._layers.values()):
             raise ValueError("cache length must be within the stored sequence")
-        self._layers = {
-            layer: tuple(part[..., :length, :] for part in pieces)
-            for layer, pieces in self._layers.items() if length
-        }
+        if not self._layers and length:
+            raise ValueError("cannot extend an empty cache")
+        if length == 0:
+            self.close()
+        else:
+            self._layers = {
+                layer: tuple(part[..., :length, :] for part in pieces)
+                for layer, pieces in self._layers.items()
+            }
 
     def fork(self, length):
         child = QuantizedKVCache()
         child._layers = dict(self._layers)
         child.truncate(length)
+        if length > 0:
+            shared = set(child._layers.keys())
+            self._shared.update(shared)
+            child._shared.update(shared)
         return child

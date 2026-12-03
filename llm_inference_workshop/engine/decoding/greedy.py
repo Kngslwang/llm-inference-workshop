@@ -1,16 +1,68 @@
 """Single-request greedy text generation using the standard attention backend."""
 
+from functools import lru_cache
+import os
+
 import torch
+from torch.nn import functional as F
 
 from ...config import EngineConfig
 from ...layers.variants import configure_layers
+from ..parallelism.runtime import (
+    BackendDevice,
+    MLX_DEVICE,
+    device_name,
+    generation_device,
+    mlx_is_available,
+    mps_is_available,
+    resolve_device_name,
+    resolve_target_device,
+    synchronize_device,
+)
 
 
-def generation_device(name: str) -> torch.device:
-    device = torch.device(name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable. Set <device>cpu</device> to run on CPU.")
-    return device
+@lru_cache(maxsize=1)
+def mps_supports_bfloat16() -> bool:
+    if not mps_is_available():
+        return False
+    try:
+        q = torch.ones((1, 1, 2, 4), device="mps", dtype=torch.bfloat16)
+        k = torch.ones_like(q)
+        v = torch.ones_like(q)
+        scores = (q @ k.transpose(-1, -2)).float()
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        torch.mps.synchronize()
+        return bool(scores.isfinite().all().item() and out.float().isfinite().all().item())
+    except Exception:
+        return False
+
+
+def preferred_torch_dtype(device: torch.device, config=None):
+    if device.type == "cuda":
+        return "auto"
+    if device.type == "mps":
+        override = os.environ.get("UNILLM_MPS_DTYPE", "").strip().lower()
+        if override:
+            mapping = {
+                "bfloat16": torch.bfloat16,
+                "bf16": torch.bfloat16,
+                "float16": torch.float16,
+                "fp16": torch.float16,
+                "float32": torch.float32,
+                "fp32": torch.float32,
+            }
+            if override not in mapping:
+                raise ValueError(f"unsupported UNILLM_MPS_DTYPE: {override}")
+            return mapping[override]
+        dtype = getattr(config, "torch_dtype", None)
+        if dtype == "bfloat16":
+            return torch.bfloat16 if mps_supports_bfloat16() else torch.float16
+        if dtype == "float16":
+            return torch.float16
+        if dtype in ("float32", None):
+            return torch.float32
+        return "auto"
+    return torch.float32
 
 
 def load_model(checkpoint, config, device, engine):
@@ -34,7 +86,7 @@ def load_model(checkpoint, config, device, engine):
     model = model_class.from_pretrained(
         checkpoint,
         config=config,
-        torch_dtype="auto" if device.type == "cuda" else torch.float32,
+        torch_dtype=preferred_torch_dtype(device, config),
         qkv_projection=qkv_projection,
     )
     configure_layers(model, engine)
@@ -65,14 +117,15 @@ def validate_token_budget(input_ids, max_new_tokens, config):
         raise ValueError("prompt and requested completion exceed the model context length")
 
 
-def greedy_tokens(model, input_ids, max_new_tokens, stop_ids=(), *, packed=False):
+def greedy_tokens(model, input_ids, max_new_tokens, stop_ids=(), *, packed=False, attention_kernel=None):
     current = input_ids
     cache = None
+    kernel_kwargs = {"attention_kernel": attention_kernel} if attention_kernel is not None else {}
     for _ in range(max_new_tokens):
         if packed:
-            result = model.forward_packed(current.unbind(), past_key_values=cache)
+            result = model.forward_packed(current.unbind(), past_key_values=cache, **kernel_kwargs)
         else:
-            result = model(current, past_key_values=cache, use_cache=True, logits_to_keep=1)
+            result = model(current, past_key_values=cache, use_cache=True, logits_to_keep=1, **kernel_kwargs)
         current = result.logits.argmax(dim=-1)
         token_id = current.item()
         if token_id in stop_ids:
@@ -81,9 +134,10 @@ def greedy_tokens(model, input_ids, max_new_tokens, stop_ids=(), *, packed=False
         yield token_id
 
 
-def greedy_batch(model, sequences, max_new_tokens, *, packed, pad_id):
+def greedy_batch(model, sequences, max_new_tokens, *, packed, pad_id, attention_kernel=None):
     """Generate fixed-length batches with left padding or explicit sequence boundaries."""
     cache = None
+    kernel_kwargs = {"attention_kernel": attention_kernel} if attention_kernel is not None else {}
     if not packed:
         width = max(tokens.numel() for tokens in sequences)
         current = torch.stack([
@@ -96,11 +150,11 @@ def greedy_batch(model, sequences, max_new_tokens, *, packed, pad_id):
         positions = (mask.long().cumsum(dim=1) - 1).clamp_min(0)
     for _ in range(max_new_tokens):
         if packed:
-            result = model.forward_packed(sequences, past_key_values=cache)
+            result = model.forward_packed(sequences, past_key_values=cache, **kernel_kwargs)
         else:
             result = model(
                 current, attention_mask=mask, position_ids=positions,
-                past_key_values=cache, use_cache=True, logits_to_keep=1,
+                past_key_values=cache, use_cache=True, logits_to_keep=1, **kernel_kwargs,
             )
         cache = result.past_key_values
         current = result.logits.argmax(dim=-1)

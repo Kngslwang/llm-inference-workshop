@@ -52,6 +52,7 @@ class DecodeGraph:
     def __init__(self, decoder, batch):
         self.decoder = decoder
         self.metadata = torch.empty((3, batch), dtype=torch.int32, device=decoder.device)
+        self.host_metadata = torch.empty((3, batch), dtype=torch.int32, pin_memory=True)
         self.graph = None
         self.output = None
 
@@ -84,11 +85,11 @@ class DecodeGraph:
         return self.select_tokens(self.forward())
 
     def run(self, requests):
-        host = torch.tensor([
-            [request.output[-1] for request in requests],
-            [request.cache.get_seq_length() for request in requests],
-            [request.cache.row for request in requests],
-        ], dtype=torch.int32, pin_memory=True)
+        host = self.host_metadata
+        for index, request in enumerate(requests):
+            host[0, index] = request.output[-1]
+            host[1, index] = request.cache.get_seq_length()
+            host[2, index] = request.cache.row
         self.metadata.copy_(host, non_blocking=True)
         capture_greedy = self.decoder.scope is GraphScope.GREEDY
         if self.graph is None:
