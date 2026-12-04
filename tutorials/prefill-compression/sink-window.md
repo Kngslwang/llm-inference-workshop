@@ -17,7 +17,7 @@ Physical len: min(L, S + W)          Logical RoPE offset: L (preserved!)
 ```
 
 1. Because autoregressive softmax must sum to `1.0`, early initial tokens
-   (`0..S-1`) act as high-probability probability sinks stabilizing attention
+   (`0..S-1`) act as attention sinks stabilizing attention
    distributions even when middle context is discarded (Xiao et al., 2023).
 2. During each prefill chunk, all chunk tokens run causally through the model so
    every position receives full local and sink context.
@@ -46,7 +46,7 @@ Physical len: min(L, S + W)          Logical RoPE offset: L (preserved!)
 
 1. Run Sink + Window compression from the CLI with compact sink/window limits:
    ```bash
-   llm-inference-workshop --config configs/qwen3.xml --device auto --prefill-compression sink-window --prefill-sink-tokens 4 --prefill-window-tokens 16 --prompt "Repeat: A B C D E F G H I J K L M N O P Q R S T" --out -
+   llm-inference-workshop --config configs/qwen3-cpu.xml --prefill-compression sink-window --prefill-sink-tokens 4 --prefill-window-tokens 16 --prompt "Repeat: A B C D E F G H I J K L M N O P Q R S T" --out -
    ```
 2. In the Web Playground, open Stage 3 (**Attention ↔ KV cache**), select
    **Sink + window (StreamingLLM)**, and inspect the **KV retained (%)** metric
@@ -54,9 +54,7 @@ Physical len: min(L, S + W)          Logical RoPE offset: L (preserved!)
 
 ## Constraints and Trade-offs
 
-- **Bounded O(S + W) KV memory:** Caps memory usage cleanly to a constant size
-  regardless of prompt length, accelerating memory-bound decode reads.
-- **No attention-score heuristic cost:** Eviction runs in `O(1)` index selection
-  with zero auxiliary similarity matrix overhead during prefill.
+- Each prefill chunk can grow the cache before eviction. After eviction, the cache retains up to `S + W` prompt positions per layer. The cache can grow again as decode adds generated tokens.
+- Eviction uses token positions. Contiguous caches shrink backing buffers after substantial eviction, while paged caches release dropped pages for reuse. Repacking retained entries can still cost time.
 - **Verbatim middle recall loss:** Facts residing strictly inside evicted middle
   spans (outside sinks and local window) cannot be re-read verbatim during decode.

@@ -27,7 +27,7 @@ input_ids [B, T] (int64) ──► row gather W_embed[input_ids] ──► hidde
 ```
 
 When `weight_quantization="int8"` is enabled, `Int8Embedding` stores `W_embed` as INT8
-values plus per-row FP32 scales and dequantizes only the `N_tok` indexed rows
+values plus per-row scales and dequantizes only the `N_tok` indexed rows
 (`rows.values[input_ids]`, `rows.scales[input_ids]`) instead of materializing the full
 `[V, H]` matrix.
 

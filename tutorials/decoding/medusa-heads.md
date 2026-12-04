@@ -44,6 +44,8 @@ Verify: target([last_token, d_1 .. d_H], return_hidden_states=True) ──► ac
 - Missing `--draft-model` or corrupt/mismatched SafeTensors weights fail fast
   with descriptive `ValueError` exceptions instead of falling back silently.
 
+With MPS BF16 SDPA, runtime INT8 weights and a contiguous INT8 KV cache, the verifier checks proposals one token at a time to keep the greedy result stable across tensor shapes. The counter records each target forward. Use trained head weights to measure acceptance or throughput on your model.
+
 ## Try It in the Workshop
 
 1. Point `--draft-model` at a directory with `config.json` and

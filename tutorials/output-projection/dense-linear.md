@@ -35,7 +35,7 @@ Because `Q_w` (`num_attention_heads × head_dim`) can exceed `hidden_size` when 
 - `EngineConfig` (`llm_inference_workshop/config.py`) sets `output_projection: str = "dense"` as the default in `LAYER_CHOICES["output_projection"]`.
 - `GroupedQueryAttention` (`llm_inference_workshop/layers/transformer.py`) initializes `self.o_proj = nn.Linear(query_width, config.hidden_size, bias=config.attention_bias)`, and `forward` returns `self.o_proj(attended.transpose(1, 2).flatten(-2))`.
 - `configure_layers` (`llm_inference_workshop/layers/variants.py`) checks `shard_output = options.output_projection == "row_parallel"` and `shard_qkv = options.qkv_projection == "tensor_parallel"`. When `not shard_output and shard_qkv`, it wraps `attention.o_proj` in `GatheredInputLinear(attention.o_proj, parallel)` (`llm_inference_workshop/layers/parallel.py`), allocating writable gather buffers (`with torch.inference_mode(False):`) for `dist.all_gather`.
-- Under `weight_quantization="int8"`, `quantize_model` (`llm_inference_workshop/engine/compression/weights.py`) replaces `o_proj` with `Int8Linear`, dequantizing weights in `8192`-row chunks.
+- Under `weight_quantization="int8"`, `quantize_model` (`llm_inference_workshop/engine/compression/weights.py`) replaces `o_proj` with `Int8Linear`, using dtype-native math and splitting output projections above 65,536 rows.
 - On Apple MLX, `MLXAttention` (`llm_inference_workshop/engine/mlx_backend.py`) builds `self.o_proj = MLXLinear(self.query_width, config.hidden_size, ...)`, and `validate_mlx_options` requires `output_projection == "dense"`.
 
 ## Try It in the Workshop

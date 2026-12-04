@@ -25,7 +25,7 @@ Tied vocabulary table savings (Qwen/Qwen3-0.6B, vocab_size=151936, hidden_size=1
   FP32        (4 bytes): 151,936 * 1,024 * 4 = 622,329,856 bytes (~593.5 MiB) stored once
 ```
 
-Because `ModelConfig.from_directory()` rejects Hugging Face checkpoints that already carry a `quantization_config` field, original floating-point loading is always the starting state for every model in the workshop.
+The PyTorch loader can reconstruct floating-point weights from supported pre-quantized checkpoints, including FP8, FP8 compressed-tensors, AWQ GEMM, GPTQ, and ModelOpt FP8, NVFP4 and MXFP8. Original runtime precision uses the reconstructed weights when the source checkpoint is quantized.
 
 | Property | Original Precision (`none`) | INT8 Weights (`int8`) |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ Compare against **INT8 weights**:
 
 ## Constraints and Trade-offs
 
-- **Unquantized checkpoints only (`llm_inference_workshop/models/config.py`)**: `ModelConfig.from_directory()` raises `ValueError("quantized checkpoints are not supported")` if `config.json` contains `quantization_config`; checkpoints always load in floating point before optional post-load compression.
+- **Checkpoint validation**. The loader reports an explicit error for unsupported formats, including AWQ GEMV or a configured compressed-tensors KV scheme. Native MLX requires unquantized SafeTensors. [Format validation](https://github.com/Kngslwang/llm-inference-workshop/blob/main/llm_inference_workshop/engine/compression/formats.py)
 - **Required for advanced execution (`llm_inference_workshop/engine/runner.py`, `llm_inference_workshop/engine/mlx_backend.py`, `llm_inference_workshop/web/static/app.js`)**: `attention=flash-graph`, `parallelism=tensor`, `parallelism=expert`, `mlp=packed`, tensor-sharded layer choices, and Apple `mlx` all require `weight_quantization=none`.
 - **Trade-off**: pays ~2× model weight memory over INT8 (`bf16`/`fp16`), in exchange for exact checkpoint numerics, zero dequantization latency, and full compatibility with fused kernels and CUDA graphs.
 - **References**:

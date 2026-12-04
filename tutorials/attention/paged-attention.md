@@ -2,86 +2,52 @@
 
 ## Overview
 
-**Paged Attention** (`attention="paged"`, labeled **Blockwise paged** in the Playground) computes causal grouped-query attention directly over non-contiguous physical KV pages managed by `PagedKVCache`, eliminating the temporary contiguous `torch.cat` gather buffer created when non-paged backends read paged storage.
-
-Using `OnlineSoftmax` in `torch.float32`, `paged_attention` streams one physical page (`<= page_size` tokens) at a time during both prefill and decode, shares KV heads across GQA query groups without repeating tensors, and supports per-block `int8` KV decompression natively. It shares this `OnlineSoftmax` accumulator directly with distributed `context_attention`.
+Paged attention reads the KV cache through a page table. Requests can grow, share a prefix,
+and release cache pages without reserving one large contiguous allocation per request. In the
+Playground, **Blockwise paged** selects this attention backend. **Paged** under **KV
+allocation** selects the storage layout.
 
 ## How It Works
 
-Given post-RoPE `query` (`[B, H_q, T_q, D]`) and incoming `key, value` (`[B, H_kv, T_q, D]`) with a `PagedKVCache` instance:
-
-1. **Page append**: `cache.append(key, value, layer_idx)` writes the `T_q` tokens into fixed `page_size` `Page` objects acquired from `PagePool` (handling CoW tail splits if `pages[-1].refs > 1` and quantizing to `int8` + FP32 scales when `pool.int8` is `True`).
-2. **GQA-reshaped online softmax**: `OnlineSoftmax(query, kv_heads, scale)` casts `query` to `torch.float32` and reshapes `[B, H_q, T_q, D]` into `[B, H_kv, groups, T_q, D]` (`groups = H_q // H_kv`), initializing running `maximum` (`-inf`), `denominator` (`0`), and `numerator` (`0`).
-3. **Blockwise page accumulation**: Iterating `cache.blocks(layer_idx, query.dtype)` yields valid slices `[B, H_kv, count, D]` (`count <= page_size`) across token range `[start, stop)`. Each page builds a causal mask `slots <= query_slots[:, None]` (plus any `attention_mask[:, ..., start:stop]` slice), rescales the running normalizer via Milakov-Gimelshein updates, and returns `numerator / denominator` in `query.dtype`:
+1. Append new keys and values to the request's page table. If the request shares a partially filled tail page, copy the page before writing to it.
+2. For sequences up to 1,024 KV positions, use one gather and PyTorch SDPA when the inputs allow it. For longer sequences, attention softcapping, or MPS BF16 with more than one query token, use the online softmax path.
+3. The online path gathers up to 512 tokens at a time. Update the running row maximum, denominator and weighted sum in FP32. Normalize once after the final chunk.
+4. When KV uses INT8 storage, expand the gathered keys and values to the query dtype. Logical positions preserve causal and sliding-window masks after eviction.
 
 ```text
-query [B, H_kv, G, T_q, D] (fp32)
-   │
-   ▼  for page_k, page_v in cache.blocks(layer_idx, query.dtype):   # [B, H_kv, count, D], count <= page_size
-   │    scores = (query @ page_k.unsqueeze(2)^T) * scale ─► mask(~allowed, -inf)
-   │    m_new  = max(maximum, scores.amax(dim=-1, keepdim=True))
-   │    adjust = exp(maximum - safe_m_new);  weights = exp(scores - safe_m_new)
-   │    denom  = adjust * denom + weights.sum(-1, keepdim=True)
-   │    num    = adjust * num   + weights @ page_v.unsqueeze(2)
-   ▼
-output = (numerator / denominator.clamp_min(tiny)).reshape([B, H_q, T_q, D]).to(query.dtype)
+Page table → gather K/V
+             ├─ short compatible sequence → SDPA
+             └─ chunked reads → FP32 running softmax → attention output
 ```
-
-| Property | `paged_attention` | `standard` / `sdpa` / `flash` with `PagedKVCache` |
-| --- | --- | --- |
-| KV read mechanism | Streams `cache.blocks` (`<= page_size` tokens per step) | Calls `PagedKVCache.update`, running `torch.cat` over all pages |
-| GQA head sharing | Unflattened `[B, H_kv, G, T_q, D]` broadcasts over `page_k.unsqueeze(2)` | `standard` repeats KV; `sdpa` / `flash` use `enable_gqa` |
-| INT8 KV decompression | Dequantizes one page slice at a time inside `blocks` | Dequantizes the entire concatenated sequence into FP16/BF16 |
-| Device availability | CUDA, MPS, CPU (PyTorch only) | `standard`/`sdpa`: all devices; `flash`: CUDA only |
 
 ## Implementation in This Codebase
 
-- `llm_inference_workshop/engine/attention/online.py`: Defines `OnlineSoftmax` (`__init__`, `add`, `combine_ranks`, `finish`) and `paged_attention`, enforcing `isinstance(cache, PagedKVCache)` and validating `attention_mask.shape == (query.size(0), previous + key.size(-2))`.
-- `llm_inference_workshop/engine/kv_cache/paged.py`: Implements `PagePool` and `PagedKVCache` (`append`, `blocks`, `update`, `fork`, `truncate`, `close`), delegating `int8` compression to `llm_inference_workshop/engine/compression/kv.py`.
-- `llm_inference_workshop/engine/parallelism/context.py`: `context_attention` reuses `OnlineSoftmax` and calls `combine_ranks()` to all-reduce partial `maximum`, `denominator`, and `numerator` tensors across distributed ranks.
-- `llm_inference_workshop/engine/runner.py`: Maps `AttentionBackend.PAGED` to `paged_attention` and enforces `options.kv_cache == KVCacheAllocation.PAGED`.
+| Component | Role |
+| --- | --- |
+| `PagedKVCache` | Manages per-request block tables, shared pages and copy-on-write |
+| `PagePool` | Recycles physical pages across requests |
+| `paged_attention` | Selects SDPA or chunked online softmax |
+| `OnlineSoftmax` | Accumulates masked grouped-query attention and supports context-parallel reduction |
+
+See `llm_inference_workshop/engine/attention/online.py`,
+`llm_inference_workshop/engine/kv_cache/paged.py`, and
+`llm_inference_workshop/engine/parallelism/context.py`.
 
 ## Try It in the Workshop
 
-1. Launch the Web Playground with `configs/qwen3-paged.xml`:
-   ```bash
-   python -m llm_inference_workshop.web --config configs/qwen3-paged.xml
-   ```
-2. Confirm **Attention backend** is **Blockwise paged** (`paged`), **KV allocation** is **Paged** (`paged`), **Prefix reuse** is **Radix tree** (`radix`), and **Scheduler** is **Cache-aware batching** (`cache-aware`).
-3. Run a 2-prompt batch sharing a system instruction prefix (`Max tokens per prompt` = `32`) twice, then keep **KV allocation** on **Paged** (`paged`), switch **Attention backend** to **PyTorch SDPA** (`sdpa`) or **CUDA FlashAttention** (`flash`), and toggle **KV compression** -> **INT8 KV cache** (`int8`).
-4. XML preset (`configs/qwen3-paged.xml`) and `bench.py` comparison against `sdpa` over paged KV:
-   ```xml
-   <llm-inference-workshop>
-       <model_id>Qwen/Qwen3-0.6B</model_id>
-       <device>cuda</device>
-       <scheduler>cache-aware</scheduler>
-       <kv_cache>paged</kv_cache>
-       <prefix>radix</prefix>
-       <attention>paged</attention>
-       <page_size>16</page_size>
-       <max_cache_pages>512</max_cache_pages>
-       <max_new_tokens>32</max_new_tokens>
-   </llm-inference-workshop>
-   ```
-   ```bash
-   python bench.py --compare-serving --launch-defaults --backends workshop \
-     --config configs/qwen3-paged.xml \
-     --selection 'sdpa-paged:attention=sdpa' \
-     --prompt "Explain how blockwise online softmax avoids full contiguous KV gathers." \
-     --output-tokens 32 --warmup 2 --runs 5 --detailed
-   ```
-5. Compare against `sdpa` over `paged` (or `contiguous`) in **Compare runs**:
-   - **TTFT**: higher on cold prompts due to Python page-table iteration, dropping sharply on warm prefix hits (`reused_tokens > 0`).
-   - **TPOT & P99 ITL**: higher than `sdpa` / `flash` because each layer iterates over `Page` objects in Python per decode step.
-   - **Peak memory / Mean memory**: stays tightly bounded without contiguous gather copies (`torch.cat`)—especially visible with **INT8 KV cache**.
-   - **`reused_tokens`**: reports exact shared prefix tokens in `<N> prompt tokens reused` (`0` when `prefix=none`).
+```bash
+python -m llm_inference_workshop.web --config configs/qwen3-paged.xml
+```
+
+1. Launch with the CUDA preset above, or add `--device mps` or `--device cpu` to use another PyTorch device.
+2. Run a batch of two prompts sharing a long prefix. On a repeat run, check the reused token count with **Prefix reuse** set to **Radix tree**.
+3. Hold allocation and cache precision fixed, switch between **Blockwise paged** and **PyTorch SDPA**, then warm up each setting. Compare **TTFT**, **TPOT**, and output.
 
 ## Constraints and Trade-offs
 
-- **Strict KV allocation lock (`llm_inference_workshop/engine/runner.py`, `llm_inference_workshop/web/static/app.js`)**: `InferenceEngine.validate` raises `ValueError("paged attention requires paged KV allocation")` if `kv_cache != "paged"`. In the UI, choosing **Blockwise paged** sets **KV allocation** to **Paged**; switching **KV allocation** back to **Contiguous** resets **Attention backend** to **Standard**.
-- **PyTorch-only (`llm_inference_workshop/engine/mlx_backend.py`)**: `validate_mlx_options` rejects `attention="paged"` (`PyTorch only` in the Playground UI).
-- **Incompatible with `context` parallelism (`llm_inference_workshop/engine/runner.py`)**: `parallelism="context"` mandates `attention="standard"` and `kv_cache="contiguous"`.
-- **Python loop latency vs. memory savings**: Because `paged_attention` loops over `Page` objects in Python at every layer and step rather than invoking a custom fused CUDA PagedAttention kernel, **TTFT** and **TPOT** lag behind `sdpa` and `flash` on long sequences, while avoiding transient `[B, H_kv, T_k, D]` gather allocations.
+- Select **Paged** KV allocation for blockwise attention. Native MLX uses contiguous KV. Context parallelism has its own backend with original-precision contiguous storage.
+- For short contexts, one gather can reuse the SDPA kernels at the cost of a temporary contiguous view of the sequence. Chunked online softmax bounds the size of its working tensors. Measure both on your prompt lengths.
+- On an Apple M4 Max with Qwen3-0.6B, a 256-token prompt and 16-token pages, original-precision paged TPOT improved from 175.15 to 19.97 ms. With INT8 KV it improved from 170.36 to 36.71 ms. These runs matched SDPA on the generated token IDs. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 
 ### References
 

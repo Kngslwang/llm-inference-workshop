@@ -36,7 +36,7 @@ from `~297 MiB` to `296.75 KiB`.
 | --- | --- | --- |
 | Weight matrix shape | `[151936, 1024]` (`296.75 MiB`) | `[151936, 1024]` (`INT8`) + scales (`~148.96 MiB`) |
 | Sharing with `embed_tokens` | Aliased when `tie_word_embeddings=True` | Shared `WeightRows` buffer via `id(weight)` |
-| GEMM input rows | `B` (last token per sequence only) | `B` (streamed in `8192`-row slices) |
+| GEMM input rows | `B` (last token per sequence only) | `B` (up to 65,536 output rows per slice) |
 | CUDA graph capture | Optional via `graph_scope="greedy"` | Disallowed with `flash-graph` |
 | Collectives per step | `0` (or `pipeline_transfer` to `devices[0]`) | `0` |
 
@@ -63,8 +63,7 @@ from `~297 MiB` to `296.75 KiB`.
   CUDA graph.
 - INT8 & MLX (`llm_inference_workshop/engine/compression/weights.py`,
   `llm_inference_workshop/engine/mlx_backend.py`): `Int8Linear.forward` splits `self.rows`
-  into `chunk = 8192` slices so dequantizing `lm_head` never allocates a full BF16 `[V, H]`
-  matrix. `MLXCausalLM.compute_logits` uses `self.embed_tokens` directly when `self.lm_head
+  into slices of up to 65,536 output rows, which bounds the temporary buffer for large vocabularies. `MLXCausalLM.compute_logits` uses `self.embed_tokens` directly when `self.lm_head
   is None` (`tie_word_embeddings=True`) and computes `hidden @ weight.T` on `last_hidden`.
 
 ## Try It in the Workshop

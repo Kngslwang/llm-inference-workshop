@@ -1,65 +1,55 @@
-# SnapKV Observation-Window KV Compression
+# SnapKV Observation-Window Compression
 
 ## Overview
 
-SnapKV selectively retains the most salient key-value positions from a prompt
-prefix instead of keeping only a fixed tail window. Using an observation window
-made up of the last `window_tokens` queries of each prefill chunk, SnapKV
-scores how strongly recent queries attend to earlier prefix positions, applies
-1-D max pooling to protect contiguous spans, and evicts low-importance KV entries
-layer by layer during prefill.
+SnapKV keeps prompt positions that recent queries attended to, along with the first few tokens
+and the recent observation window. It reduces the KV cache used by later decode steps. The
+selected positions can differ across layers.
 
 ## How It Works
 
 ```text
-Chunk Queries [-obs:] ──► Softmax Attention Scores on Prefix [0..prefix_len-1]
-                                │
-                                ▼ mean(heads, obs) + 1-D max_pool1d (kernel=5)
-Retained KV = [0..sink-1]  ∪  top_k(middle)  ∪  [prefix_len..key_len-1]
+Final observation queries → score earlier keys → pool neighboring scores
+Retained KV = initial sinks + highest-scoring middle positions + observation window
 ```
 
-1. After layer `i` computes its attention output in `GroupedQueryAttention.forward`,
-   `SnapKVCompressor.score_and_compress_layer` reads layer `i`'s current cached
-   keys (`cache.get_keys(i)`), repeats KV heads to match query heads (GQA), and
-   slices observation queries `q_obs = query[..., -obs:, :]`.
-2. Attention logits `(q_obs @ k_prefix^T) * scale` (including Gemma logit
-   softcapping when configured) pass through causal softmax over `[0..prefix_len-1]`.
-3. Averaging attention probabilities over batch, heads, and observation queries
-   followed by `F.max_pool1d(kernel=5)` preserves full contextual phrases rather
-   than isolated sparse tokens.
-4. Combined indices preserve attention sinks `[0..sink-1]`, top pooled middle
-   entries filling `round(key_len * prefill_keep_ratio)`, and the recent window
-   `[prefix_len..key_len-1]`, compacting `cache.keep_indices(i, kept)` CoW-safely.
+1. Process each prefill chunk and collect the queries that overlap the final observation window.
+2. At the end of prefill, score the earlier cached keys against those queries. Average the attention probabilities across heads and queries, then max-pool neighboring scores.
+3. Compute the target budget from the full logical prompt length and `prefill_keep_ratio`, with room for the sinks and observation window.
+4. Keep sinks, the highest-scoring middle positions that fit, and the window itself. The cache keeps the original logical positions for decode.
+
+The final prefill chunk may be shorter than the observation window. Carrying queries across
+chunks allows scoring once with the whole window and prevents repeated pruning from
+compounding the budget.
 
 ## Implementation in This Codebase
 
-| Component | Role | Source |
-| --- | --- | --- |
-| `SnapKVCompressor` | Observation scoring + 1-D pooling eviction | `llm_inference_workshop/engine/compression/prefill.py` |
-| `PrefillCompressionContext.on_attention` | Per-layer post-attention hook | `llm_inference_workshop/layers/transformer.py` |
-| `get_keys` & `keep_indices` | Gathers keys & evicts KV across caches | `llm_inference_workshop/engine/kv_cache/contiguous.py`, `llm_inference_workshop/engine/kv_cache/paged.py`, `llm_inference_workshop/engine/compression/kv.py` |
-| Workshop preset | Tuned SnapKV XML configuration (`0.5` keep) | `configs/qwen3-prefill-snapkv.xml` |
+| Component | Role |
+| --- | --- |
+| `PrefillCompressionContext` | Collects observation queries across chunks |
+| `SnapKVCompressor.score_and_compress_layer` | Ranks the middle positions for each layer |
+| `keep_indices` and `keep_sink_window` | Compact retained KV entries and release eligible backing storage |
+| `InferenceEngine` | Clears per-request observation state on completion or cancellation |
 
-- `InferenceEngine` executes SnapKV on single-request prefill chunks across
-  `contiguous`, `paged`, and `int8` KV caches, tracking `kv_retained_ratio` in
-  `llm_inference_workshop/web/inference.py` and `configs/qwen3-prefill-snapkv.xml`.
+See [compression
+code](https://github.com/Kngslwang/llm-inference-workshop/blob/main/llm_inference_workshop/engine/compression/prefill.py)
+and [request
+runner](https://github.com/Kngslwang/llm-inference-workshop/blob/main/llm_inference_workshop/engine/runner.py).
+When the target budget leaves room only for the sinks and window, compression skips gathering
+and scoring the keys.
 
 ## Try It in the Workshop
 
-1. Run the bundled SnapKV preset:
-   ```bash
-   llm-inference-workshop --config configs/qwen3-prefill-snapkv.xml --prompt "Summarize key design points in a long technical document..." --out -
-   ```
-2. Tune retention density via `--prefill-keep-ratio 0.35 --prefill-window-tokens 16`.
-3. In the Web Playground, choose **SnapKV pooling** in Stage 3 (**Attention ↔ KV cache**)
-   and observe **KV retained (%)** compared with **Sink + window**.
+```bash
+python -m llm_inference_workshop.web --config configs/qwen3-prefill-snapkv.xml
+```
+
+1. Use a prompt longer than the sink and recent observation window. Place a fact near the beginning and ask for it at the end.
+2. Compare **SnapKV pooling** with **Original prefill (full KV)**. Read the answers and compare **KV retained (%)** and **TTFT**.
+3. Try an observation window of 16 tokens using `--prefill-window-tokens 16`, or change the budget with `--prefill-keep-ratio 0.35`.
 
 ## Constraints and Trade-offs
 
-- **Preserves salient distant facts:** Retains sparse high-attention entities
-  anywhere in the prompt, dramatically outperforming blind sliding windows on
-  long-document QA and code comprehension (Li et al., 2024).
-- **Per-layer scoring cost:** Computing observation softmax (`obs x prefix_len`)
-  adds small prefill compute overhead in exchange for major decode KV savings.
-- **Scope bounds:** Requires `prefix=none`, `single-gpu`, eager/paged PyTorch
-  kernels (`flash-graph`, `mlx`, and `inkling2_loop` are disallowed).
+- SnapKV scores the prefix once per layer at the final chunk. Its score matrix grows with the observation window and the prefix length.
+- On an Apple M4 Max with Qwen3-0.6B, a 256-token prompt split into 64-token chunks with a 128-token observation window retained 51.56% after the budget fix, up from 26.56%. Prefill improved from 508.36 to 111.77 ms in that comparison. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+- Use a single PyTorch device with unsharded layers and `prefix=none`. Contiguous, paged and INT8 KV are available with compatible attention. Quote or retrieve details from your own prompts to check what remains after compression.

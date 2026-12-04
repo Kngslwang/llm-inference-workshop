@@ -47,11 +47,13 @@ model evaluates shared prefixes once and accepts the deepest matching path.
 - `llm_inference_workshop/engine/runner.py` caps `max_nodes` safely against both
   context limits and `PagedKVCache` free page slack inside `_speculative_decode_step`.
 
+A draft model with a compatible batch forward scores one frontier of the tree at a time. For sliding-window attention after KV eviction, the ancestor mask uses logical token distance. The Apple MPS draft-frontier A/B run improved from 11.76 to 16.44 tokens/s for the measured workload. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+
 ## Try It in the Workshop
 
 1. Run N-gram tree speculation immediately with zero extra weights:
    ```bash
-   llm-inference-workshop --config configs/qwen3.xml --decoding tree-speculation --speculative-tokens 4 --prompt "alpha beta gamma alpha beta" --out -
+   llm-inference-workshop --config configs/qwen3-mps.xml --decoding tree-speculation --speculative-tokens 4 --prompt "alpha beta gamma alpha beta" --out -
    ```
 2. Add `--draft-model <repo-or-path>` to branch over top-`k` draft probabilities.
 3. In the Web Playground, choose **PyTorch SDPA** or **Blockwise paged**,
@@ -64,7 +66,6 @@ model evaluates shared prefixes once and accepts the deepest matching path.
 - **Higher step acceptance:** Branching protects against early mismatches when
   two draft continuations tie closely at depth 1 or 2.
 - **Compute vs. branch width:** Flattening `N` tree nodes amortizes KV reads,
-  but excessive branching raises `N x N` query attention compute; modest widths
-  (`tree_width=2..3`) maximize tokens/step without compute bottlenecks.
+  but excessive branching raises `N x N` query attention compute; start with the preset width and measure both tokens per step and wall time.
 - **Attention backend requirements:** Compatible with `standard`, `sdpa`, and
   `paged`; disallowed with `flash`, `flash-graph`, `mlx`, and distributed shards.

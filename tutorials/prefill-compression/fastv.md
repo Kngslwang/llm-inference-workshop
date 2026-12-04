@@ -17,7 +17,7 @@ Layer prune_after_layer+1..N-1: hidden (B, K, H)    ──► compact KV stored 
 ```
 
 1. During the layer at `prune_after_layer` (derived from 1-based `--fastv-layer`,
-   clamped inside `[0, num_layers - 2]`), `FastVTokenPruner.compute_chunk_scores`
+   validated so `1 <= fastv_layer < num_hidden_layers`), `FastVTokenPruner.compute_chunk_scores`
    computes causal softmax attention weights from chunk queries onto chunk keys.
 2. `maybe_prune_decoder_state` runs immediately after that layer completes,
    keeping `[0..sink-1]` (on the first chunk), top-scoring middle indices up to
@@ -46,7 +46,7 @@ Layer prune_after_layer+1..N-1: hidden (B, K, H)    ──► compact KV stored 
 
 1. Run FastV token pruning via the CLI:
    ```bash
-   llm-inference-workshop --config configs/qwen3.xml --device auto --prefill-compression fastv --fastv-layer 2 --prefill-keep-ratio 0.5 --prompt "Explain Transformer prefill scaling bottlenecks..." --out -
+   llm-inference-workshop --config configs/qwen3-mps.xml --prefill-compression fastv --fastv-layer 2 --prefill-keep-ratio 0.5 --prompt "Explain Transformer prefill scaling bottlenecks..." --out -
    ```
 2. In the Web Playground, select **FastV token pruning** in Stage 3
    (**Attention ↔ KV cache**) and compare TTFT and **KV retained (%)** against
@@ -57,8 +57,6 @@ Layer prune_after_layer+1..N-1: hidden (B, K, H)    ──► compact KV stored 
 - **Faster prefill FLOPs & smaller KV:** Dropping uninformative hidden vectors
   early accelerates MLP and attention matmuls across all deep layers (`> fastv_layer`)
   while keeping early layers intact (Chen et al., 2024).
-- **Early-layer pruning irreversibility:** Tokens dropped after `fastv_layer`
-  cannot be recovered if a much deeper layer unexpectedly needs them, making
-  `fastv_layer >= 2` important so shallow contextual mixing finishes first.
+- Deeper layers have fewer KV entries after pruning. Speculative verification truncates each layer's temporary suffix relative to that layer's stored length. Sliding-window attention uses the original kept positions.
 - **Compatibility limits:** Requires `prefix=none`, `single-gpu`, eager/paged
   PyTorch models (`flash-graph`, `mlx`, and `inkling2_loop` are excluded).

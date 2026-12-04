@@ -1,78 +1,53 @@
-# INT4 Weights
+# INT4 Weights (NF4)
 
 ## Overview
 
-INT4 weight compression (`weight_quantization="int4"`) applies post-load group-wise 4-bit symmetric weight-only quantization to every `nn.Linear` and `nn.Embedding` layer, packing two 4-bit weights into each `uint8` byte to reduce weight footprint by ~75% relative to BF16/FP16.
-In addition to runtime compression of dense checkpoints, the SafeTensors loader natively reads pre-quantized 4-bit checkpoints in **AWQ**, **GPTQ**, and **ModelOpt NVFP4** formats.
+Set `weight_quantization=int4` to store weights as 4-bit NormalFloat (NF4) codes. NF4
+concentrates more of its codebook near zero, where many model weights lie. The runtime stores
+two codes per byte and a scale per group. Try it when model weight storage is the bottleneck,
+then measure how the quantized model answers your prompts.
 
 ## How It Works
 
-For runtime `weight_quantization="int4"`, `quantize_int4()` splits each row of shape `(out_features, in_features)` into fixed groups along `dim=-1` (selecting the largest valid group size from `(128, 64, 32, 16, 8, 4, 2)` that divides `in_features`, or falling back to a single row-wide group):
+1. Split each output row into groups of 64 columns when the shape allows it. Pick a smaller divisor or a row-wide group for other shapes.
+2. Divide each group by its maximum absolute value. Bucket the normalized weights into a 16-entry NF4 codebook, then pack two codes into each byte.
+3. Look up the two codes and multiply by the group scale to recover weights in the activation dtype. An eligible MPS workload can use grouped matrix multiplication and apply each scale to the partial result.
+4. Keep input embeddings and the LM head tied when the checkpoint ties those weights. Embedding lookup expands only the requested rows.
 
 ```text
-grouped = weight.float().view(rows, num_groups, group_size)
-scale   = (grouped.abs().amax(dim=-1, keepdim=True) / 7.0).clamp_min(tiny)
-q_nibs  = ((grouped / scale).round().clamp(-7, 7).to(uint8) + 8)
-packed  = q_nibs[:, 0::2] | (q_nibs[:, 1::2] << 4)   # 2 weights per uint8 byte
+weights → group scale and nearest NF4 code → packed nibbles
+packed nibbles → pair of codebook values → group-scaled result
 ```
-
-Storing unbiased nibble codes `[1, 15]` lets `dequantize_int4()` reconstruct both even and odd columns cleanly with `(nibble.int16 - 8) * scale` without sign-extension branches across CPU, CUDA, and Apple Silicon MPS.
-
-```text
-Runtime INT4 path:
-  Load SafeTensors ─► quantize_model(model, mode="int4")
-                        ├─ by_weight[id(w)] deduplicates tied embeddings & lm_head
-                        ├─ nn.Linear ─► Int4Linear (chunk=8192 row slices -> dequant -> F.linear)
-                        └─ nn.Embedding ─► Int4Embedding (gather packed rows -> dequant)
-
-Pre-quantized checkpoint path (AWQ / GPTQ / ModelOpt NVFP4):
-  config.json (quantization_config) ─► validate_quantization_config()
-                        └─ load_weights() ─► dequantize_*_w4 / _nvfp4 -> target param dtype
-```
-
-When loading pre-quantized checkpoints:
-- **AWQ W4A16**: unpacks AutoAWQ GEMM `qweight` and `qzeros` nibbles using `AWQ_REVERSE_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)` and restores `((w - zeros) * scales).T`.
-- **GPTQ W4A16**: unpacks 32-bit `qweight` and `qzeros` (handling `gptq` `+1` zero offset vs `gptq_v2` `0` offset) and indexes group scales/zeros through `g_idx` (supporting both sequential and `desc_act=True` activation order).
-- **ModelOpt NVFP4**: decodes pairs of 4-bit `E2M1` codes per byte using E4M3FN per-16-element block scales and per-tensor/per-expert outer scale factors `weight_amax / weight_outer_scale_denominator` (used by `thinkingmachines/Inkling-2-Mini` MoE experts).
 
 ## Implementation in This Codebase
 
-- `llm_inference_workshop/engine/compression/weights.py`: implements `quantize_int4()`, `dequantize_int4()`, `Int4WeightRows`, `Int4Linear`, `Int4Embedding`, and `quantize_model(model, mode="int4")`.
-- `llm_inference_workshop/engine/compression/formats.py`: implements `validate_quantization_config()`, `dequantize_awq_w4()`, `dequantize_gptq_w4()`, and `dequantize_modelopt_nvfp4()`.
-- `llm_inference_workshop/models/checkpoint.py`: detects `quantization_config` and reconstructs pre-quantized AWQ, GPTQ, and NVFP4 tensors on load (including packed QKV splitting).
-- `llm_inference_workshop/models/config.py`: validates `quantization_config` instead of rejecting supported quantized checkpoints.
-- `llm_inference_workshop/engine/decoding/greedy.py`: passes `mode=engine.compression.weight_quantization` into `quantize_model()`.
-- `llm_inference_workshop/engine/runner.py`: enables `weight_quantization="int4"` alongside `none`, `int8`, and `fp8`.
+| Component | Role |
+| --- | --- |
+| `quantize_int4` | Chooses the group size and packs NF4 indices |
+| `Int4Linear` | Runs the grouped MPS or dtype-native dequantization path |
+| `Int4Embedding` | Dequantizes selected token rows |
+| `quantize_model` | Converts eligible modules and preserves packed QKV splits |
+
+See [runtime weight
+code](https://github.com/Kngslwang/llm-inference-workshop/blob/main/llm_inference_workshop/engine/compression/weights.py).
+CUDA uses an integer lookup table with a dtype-native dequantization path. The current
+checkout has local dispatch and numerical coverage for that path.
 
 ## Try It in the Workshop
 
-Launch the Web Playground with `configs/qwen3.xml` or `configs/qwen2.5-0.5b.xml` (switching **SwiGLU MLP** to **Separate gate + up** if your preset uses `packed`):
-
 ```bash
-python -m llm_inference_workshop.web --config configs/qwen3.xml
+python -m llm_inference_workshop.web --config configs/qwen3-mps.xml
 ```
 
-1. Run twice on **Original precision** and record the second warm run as baseline.
-2. Under **Batch construction & model runner**, open **Weight compression** and select **INT4 weights**.
-3. Run inference again and check **Compare runs** (`Peak memory` drops by up to ~70–75% of dense BF16 weight bytes, while `TPOT` rises relative to unquantized cuBLAS/MPS GEMM because PyTorch dequantizes groups on the fly).
-
-To run via XML config in the CLI (`llm_inference_workshop/cli.py`):
-
-```xml
-<llm-inference-workshop>
-    <model_id>Qwen/Qwen2.5-0.5B-Instruct</model_id>
-    <device>auto</device>
-    <weight_quantization>int4</weight_quantization>
-    <mlp>separate</mlp>
-    <max_new_tokens>64</max_new_tokens>
-</llm-inference-workshop>
-```
+1. Choose **Separate gate + up** for **SwiGLU MLP** and run with **Original precision**.
+2. Change **Weight compression** to **INT4 weights**. Warm up after the model reload, then run the same prompt and output limit.
+3. Compare **Peak MiB**, **TPOT**, and the answer. Check the answer on your own workload before choosing this precision.
 
 ## Constraints and Trade-offs
 
-- **PyTorch execution & layer constraints (`llm_inference_workshop/engine/runner.py`)**: runtime `int4` weight compression requires `parallelism` != `tensor`/`expert`, unsharded layers, `mlp=separate`, and non-`flash-graph` attention (`attention=flash-graph` forbids weight compression). Apple MLX currently rejects runtime weight compression (`"PyTorch only"`).
-- **Pre-quantized memory semantics**: pre-quantized AWQ, GPTQ, and NVFP4 checkpoints are dequantized during `load_weights()` into the target floating-point dtype unless runtime `weight_quantization` is also enabled, allowing reference execution without specialized CUDA W4A16 kernels while validating exact numerical dequantization.
-- **Accuracy vs. footprint**: group-wise symmetric INT4 (`group_size <= 128`) trades higher quantization noise than INT8 or FP8 for ~2× smaller weight storage than INT8.
-- **References**:
-  - Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers* (ICLR 2023).
-  - Lin et al., *AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration* (MLSys 2024).
+- On an Apple M4 Max with Qwen3-0.6B, the earlier uniform INT4 and optimized NF4 configurations generated 4.73 and 15.98 tokens/s, respectively,
+  with 28 input and 32 output tokens. Static NF4 weights occupied 302.07 MiB.
+  Prefill logit cosine against the same-device dense BF16 reference rose from 0.819 to 0.948.
+  The revisions used different RoPE and warm-up settings. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+- Runtime weight quantization requires unsharded PyTorch layers, `mlp=separate`, and attention outside CUDA graph replay.
+- The PyTorch checkpoint loader supports AWQ GEMM, GPTQ, and ModelOpt NVFP4 as separate disk formats. Loading a supported checkpoint reconstructs floating-point weights. Apply runtime NF4 explicitly if you also want compressed in-memory storage. [Checkpoint loading](original-precision.md)

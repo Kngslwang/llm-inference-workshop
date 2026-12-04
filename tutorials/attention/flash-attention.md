@@ -8,7 +8,7 @@ Unlike `flash-graph`, `flash` runs **eagerly** through the standard `InferenceEn
 
 ## How It Works
 
-`flash_attention` obeys the `AttentionKernel` signature (`[B, H, T_q, D]` post-RoPE tensors, owning `cache.update`) under two strict preconditions (`query.is_cuda` and `attention_mask is None`):
+`flash_attention` obeys the `AttentionKernel` signature (`[B, H, T_q, D]` post-RoPE tensors, owning `cache.update`) after validating same-device CUDA tensors, matching FP16 or BF16 dtype, heads and sequence dimensions, and an unpadded request.
 
 ```text
 query [B, H_q, T_q, D], key [B, H_kv, T_q, D], value [B, H_kv, T_q, D]  (CUDA, attention_mask=None)
@@ -39,7 +39,7 @@ query [B, H_q, T_q, D], key [B, H_kv, T_q, D], value [B, H_kv, T_q, D]  (CUDA, a
 
 ## Implementation in This Codebase
 
-- `llm_inference_workshop/engine/attention/flash.py`: Defines `flash_attention`, checking `if not query.is_cuda or attention_mask is not None`, calling `cache.update(...)`, building `causal_lower_right(query_len, key_len)` when `1 < query_len < key_len`, and running `scaled_dot_product_attention` inside `sdpa_kernel(SDPBackend.FLASH_ATTENTION)`.
+- `llm_inference_workshop/engine/attention/flash.py`: Validates Q/K/V and masks before calling `cache.update(...)`, building `causal_lower_right(query_len, key_len)` when `1 < query_len < key_len`, and running `scaled_dot_product_attention` inside `sdpa_kernel(SDPBackend.FLASH_ATTENTION)`.
 - `llm_inference_workshop/engine/runner.py`: Maps `AttentionBackend.FLASH` to `flash_attention`; `InferenceEngine.validate` enforces `device_type == "cuda"` and disallows `flash` with `parallelism="context"`.
 - `llm_inference_workshop/models/_decoder.py`: `forward_packed` and `forward_padded` invoke `attention_kernel` per unpadded request slice with `attention_mask=None`.
 
@@ -80,7 +80,7 @@ query [B, H_q, T_q, D], key [B, H_kv, T_q, D], value [B, H_kv, T_q, D]  (CUDA, a
 ## Constraints and Trade-offs
 
 - **CUDA & mask-free invariants (`llm_inference_workshop/engine/runner.py`, `llm_inference_workshop/engine/attention/flash.py`)**: `InferenceEngine.validate` raises `ValueError("FlashAttention requires a CUDA device")` on `mps`, `mlx`, or `cpu` (`CUDA only` in the UI), and `flash_attention` raises `ValueError("FlashAttention requires CUDA and unpadded packed requests")` if `attention_mask is not None`.
-- **Precision & SM architecture**: `SDPBackend.FLASH_ATTENTION` requires FP16 or BF16 tensors on Ampere (SM80) or newer CUDA GPUs; FP32 weights fail kernel selection.
+- Pass matching FP16 or BF16 Q/K/V tensors and a head dimension up to 256. The backend rejects sliding windows, logit softcapping and speculative tree masks before mutating KV. CUDA FakeTensor checks cover validation and dispatch. [CUDA parity tests](https://github.com/Kngslwang/llm-inference-workshop/blob/main/tests/test_cuda_optimization_and_parity.py)
 - **Chunked/prefix prefill dependency**: Multi-token continuation (`1 < query_len < key_len`) raises `RuntimeError` if `torch.nn.attention.bias.causal_lower_right` is absent.
 - **Eager decode launch ceiling**: Although `flash` eliminates quadratic attention memory and speeds up prefill, single-token decode still pays Python launch latency until switched to `flash-graph`.
 

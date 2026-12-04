@@ -2,91 +2,85 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-## 项目概览
+在本地运行大模型，跟踪一条请求如何从调度进入 Prefill，再逐步生成 token。你可以在 Playground 里逐项切换注意力、KV 缓存、权重量化和解码策略，对比延迟、吞吐和显存。每个选项都有相应的教程和代码入口。
 
-LLM Inference Workshop 是一个面向教学与实验的模块化大模型推理工坊，支持在
-**NVIDIA CUDA**、**Apple Silicon（PyTorch MPS 与原生 MLX）** 以及 **CPU** 上运行
-`Qwen2 / Qwen2.5`、`Qwen3`、`Qwen3 MoE`、`Mistral`、`Llama 3`、`Gemma 2 / 3` 与
-`Inkling-2-Loop` 模型。你可以在可点击的交互式管线界面中追踪请求从
-Prefill 到 Decode 的全过程，逐项切换引擎策略、权重量化方式（`int8`、`int4`、`fp8`）或模型算子，
-直接点击查看对应原理教程，并实时对比延迟、吞吐与显存变化。
+[快速开始](#快速开始) · [第一次实验](#第一次实验) · [支持的配置](#支持的配置) · [实测结果](#实测结果) · [教程索引](#教程索引) · [验证](#验证)
 
-## 核心特性
+## 快速开始
 
-- **全栈本地化 PyTorch 引擎**：完整自研模型前向传播（`qwen2`、`qwen3`、`qwen3_moe`、`llama`、`mistral`、`gemma2`、`gemma3_text`、`inkling2_loop`）、KV Cache 分配器、前缀复用树、调度器、运行时（`int8`、`int4`、`fp8`）与预量化（`FP8`、`AWQ`、`GPTQ`、`ModelOpt NVFP4 / MXFP8`）权重加载，以及多卡并行策略，并对不兼容组合提供明确校验。
-- **FlashAttention + CUDA Graph 批量解码**：结合持久 KV 行缓存、`decode` 批处理图捕获与预分配 pinned `host_metadata`，支持 `decoder` 与 `greedy`（含 LM Head 与 Argmax）两种捕获作用域。
-- **Apple Silicon 原生加速**：提供跨平台 PyTorch SDPA（`sdpa`）、MPS BF16 实测探针与原生 `F.rms_norm` 加速，并内置可选 Apple MLX 后端（[mlx_backend.py](llm_inference_workshop/engine/mlx_backend.py)），支持容量倍增 CoW KV 复用与单步 `mx.async_eval` 解码流水线。
-- **单模块消融与同容量对比基准**：通过 `bench.py` 和 `tune.py` 逐层隔离测量优化收益，或与 Nano-vLLM、SGLang、vLLM 进行同容量 HTTP 服务对比。
-
-## 交互式管线架构
-
-Web Playground（`llm_inference_workshop.web`）与 `InferenceEngine` 中的每个请求都按以下四个阶段流转：
-
-```text
-Prompt / Token IDs
-  │
-  ▼
-[1. 请求接入与调度]              scheduler (static | continuous | cache-aware)
-  │                              prefix    (none | apc | radix)
-  ▼
-[2. 批构建与运行器]              input_layout (dense | packed)
-  │                              parallelism  (single-gpu | tensor | pipeline | expert | context)
-  │                              weight_quantization (none | int8 | int4 | fp8)
-  ▼
-[3. 模型执行（Prefill / Decode）]
-  │  ├─ embedding (dense | vocab_parallel), graph_scope (decoder | greedy)
-  │  └─ Transformer Block × N:
-  │       rms_norm ─► qkv_projection ─► rope ─► attention ◄──► KV cache (contiguous | paged, none | int8, sink-window | snapkv | fastv)
-  │                                               │
-  │                                               ▼
-  │                                     output_projection ─► residual_norm ─► mlp
-  ▼
-[4. Token 采样与流式输出]        final RMSNorm ─► lm_head ─► decoding (normal | ngram | draft | tree-speculation | medusa | eagle) ─► EOS / 长度检查
-```
-
-## 快速开始与 XML 预设
-
-需使用 Python 3.9 及以上版本。首次运行若本地 Hugging Face 缓存缺失，会自动拉取
-`Qwen/Qwen3-0.6B`（也可通过 `--model /path/to/checkpoint` 指定本地权重目录）。
-
-### NVIDIA CUDA
-
-```bash
-python -m pip install -r requirements.txt
-python -m llm_inference_workshop.web
-```
-
-在单卡环境安装 FlashAttention 2 且不传入 `--config` 启动时，Playground 默认加载优化后的
-CUDA Graph 预设（`configs/qwen3-graph-optimized.xml`）；否则自动回退至标准注意力基线。启动后打开
-[http://127.0.0.1:8765](http://127.0.0.1:8765)。
-
-### Apple Silicon（MPS 与 MLX）
-
-```bash
-python -m pip install -e '.[inference,mlx]'
-python -m llm_inference_workshop.web --config configs/qwen3-mlx.xml
-# 或使用 PyTorch Metal (MPS) 运行：
-python -m llm_inference_workshop.web --config configs/qwen3-mps.xml
-```
-
-### CPU
+在仓库根目录运行。新环境可以从 Python 3.12 开始。
 
 ```bash
 python -m pip install -e '.[inference]'
-python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml
 ```
 
-### 内置 XML 预设清单
+根据设备选择启动命令。
+
+| 设备 | 启动命令 |
+| --- | --- |
+| CPU | `python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml` |
+| Apple Silicon，使用 PyTorch MPS | `python -m llm_inference_workshop.web --config configs/qwen3-mps.xml` |
+| NVIDIA GPU，使用支持 CUDA 的 PyTorch | `python -m llm_inference_workshop.web --config configs/qwen3.xml` |
+
+Apple Silicon 也可以用 `python -m pip install -e '.[inference,mlx]'` 安装原生 MLX 后端，再用 `--config configs/qwen3-mlx.xml` 启动。量化、Prefill 压缩和投机解码实验请选择 PyTorch 预设。
+
+打开[本地 Playground](http://127.0.0.1:8765)，输入 `The capital of France is`，点击 **Run inference**。预设使用 `Qwen/Qwen3-0.6B`，初次运行会按需从 Hugging Face 获取权重和 tokenizer。使用本地权重时，在启动命令后加上 `--model /path/to/checkpoint`。
+
+也可以直接用命令行推理。CLI 从 XML 读取模型和生成上限，重复传入 `--prompt` 可以提交一批请求。
+
+```bash
+llm-inference-workshop --config configs/qwen3-cpu.xml \
+  --prompt "The capital of France is" --out -
+```
+
+## 第一次实验
+
+1. 用快速开始中的任一 PyTorch 预设启动 Playground。粘贴一段含有重复结构的表格或代码，将 **Max tokens per prompt** 设为 32。
+2. 用 **Normal greedy** 跑两次，以第二次作为热身后的基线。在 **Decode** 视图把 **Decoding strategy** 切换为 **N-gram lookup**，热身一次后用同一条提示词再运行。
+3. 在 **Compare runs** 中对比输出内容及每个输出 token 的耗时（TPOT）。**Acceptance rate** 是草稿 token 的接受比例，**Tokens per step** 将解码输出的 token 数除以目标模型执行的步数。重复结构越多，N-gram 越容易找到候选。 [N-gram 教程](tutorials/decoding/ngram-speculation.md)
+
+接下来可以换成长提示词，将 **Prefill compression** 从 **Original prefill (full KV)** 切换到 **SnapKV pooling**，比较 KV 保留比例、首 token 延迟（TTFT）和回答内容。压缩会移除部分上下文，建议用自己的任务检查回答质量。若要试 **CUDA Graph**，先安装匹配的 FlashAttention 2，再启动优化后的 Graph 预设，并对每种 batch 形状分别热身。 [SnapKV 教程](tutorials/prefill-compression/snapkv.md) · [CUDA Graph 教程](tutorials/decode/cuda-graph-decoding.md)
+
+## 跟踪一条请求
+
+**调度 → Prefill → Decode → 流式输出**
+
+- 调度器接纳请求、组织输入张量并查找可复用的提示词前缀。 [连续批处理](tutorials/scheduler/continuous-batching.md) · [Radix 前缀复用](tutorials/prefix-reuse/radix-tree.md)
+- Prefill 处理提示词，把注意力的键和值写入 KV 缓存。分页分配决定张量放在哪里，Prefill 压缩决定缓存保留哪些提示词位置。 [分块 Prefill](tutorials/prefill/chunked-prefill.md) · [分页 KV 分配](tutorials/kv-cache/paged-allocation.md)
+- Decode 读取缓存并生成 token。投机解码先提出候选，再由目标模型验证。CUDA Graph 可重放支持的解码路径。 [贪心解码](tutorials/decode/greedy-decoding.md) · [草稿模型投机解码](tutorials/decoding/draft-model-speculation.md)
+
+CLI 和 Playground 使用同一套可配置引擎。可以用 [bench.py](bench.py) 对比设置，用 [tune.py](tune.py) 搜索本机适用的层组合。对比时固定模型、提示词、生成上限和热身流程。
+
+## 支持的配置
+
+PyTorch 后端支持 Qwen2/2.5、Qwen3、Qwen3 MoE、Llama 3、Mistral、Gemma 2、Gemma 3 文本模型和 Inkling-2-Loop。MLX 后端支持 Qwen2/2.5、Qwen3、Llama 3 和 Mistral 的未量化检查点。可用功能取决于模型架构和引擎配置。
+
+| 功能 | PyTorch CPU / MPS / CUDA | 原生 MLX |
+| --- | --- | --- |
+| 注意力与 KV 分配 | Standard、SDPA、Paged。Flash 和 CUDA Graph 需要 CUDA 与 FlashAttention 2。 | Standard、SDPA、连续 KV |
+| 调度与前缀复用 | 静态、连续、缓存感知调度。缓存配置允许时可用 Hash APC 和 Radix。 | 支持相同的调度与前缀策略 |
+| 运行时量化 | INT8、以 `int4` 启用的 NF4、FP8 权重，可选 INT8 KV。 | 原精度 |
+| 预量化检查点 | FP8、FP8 compressed-tensors、AWQ GEMM、GPTQ、ModelOpt FP8/NVFP4/MXFP8。加载时还原浮点权重，可再启用运行时量化。 | 未量化检查点 |
+| 解码 | 贪心、N-gram、草稿模型、树形投机、Medusa、EAGLE | 贪心 |
+| Prefill 压缩 | Sink + window、SnapKV、FastV | 原始 Prefill |
+| 并行 | 单设备。CUDA 也可对兼容模型和配置使用张量、流水线、专家及上下文并行。 | 单设备 |
+
+- 运行时权重量化要求模型层不分片，且 MLP 的 gate/up 投影分开。CUDA Graph 要求受支持的全注意力稠密模型、原精度、连续 KV 和单张 CUDA 显卡。 [权重精度](tutorials/weight-quantization/original-precision.md) · [CUDA Graph 组合约束](tutorials/attention/flash-attention-with-cuda-graphs.md)
+- Prefill 压缩要求使用单个 PyTorch 设备并设置 `prefix=none`，可搭配分页 INT8 KV 和支持的投机解码策略。FastV 要求 `1 <= fastv_layer < num_hidden_layers`。Inkling-2-Loop 使用常规解码和原始 Prefill。 [FastV 教程](tutorials/prefill-compression/fastv.md)
+- N-gram 无需额外权重。草稿模型需要兼容的 tokenizer，Medusa 和 EAGLE 需要匹配目标模型的 head 权重，可用 `--draft-model` 指定。 [解码教程](#解码与权重存储)
+
+<details>
+<summary>全部 15 个 XML 预设</summary>
 
 | 预设文件 | 设备 | Attention | 核心配置 | 用途 |
 | --- | --- | --- | --- | --- |
 | [`qwen3.xml`](configs/qwen3.xml) | `cuda` | `standard` | `qkv=packed`，其余全密集基线 | CUDA 基线对比预设 |
 | [`qwen3-paged.xml`](configs/qwen3-paged.xml) | `cuda` | `paged` | `scheduler=cache-aware`、`kv_cache=paged`、`prefix=radix` | 分页 KV 与前缀复用示例 |
 | [`qwen3-speculative-ngram.xml`](configs/qwen3-speculative-ngram.xml) | `auto` | `sdpa` | `decoding=ngram`、`speculative_tokens=4`、`ngram_size=3` | 零额外权重 N-gram 投机解码预设 |
-| [`qwen3-prefill-snapkv.xml`](configs/qwen3-prefill-snapkv.xml) | `auto` | `sdpa` | `prefill_compression=snapkv`、`keep_ratio=0.5`、`prefix=none` | SnapKV Prefill KV 压缩预设 |
+| [`qwen3-prefill-snapkv.xml`](configs/qwen3-prefill-snapkv.xml) | `auto` | `sdpa` | `prefill_compression=snapkv`、`prefill_keep_ratio=0.5`、`prefix=none` | SnapKV Prefill KV 压缩预设 |
 | [`qwen3-graph.xml`](configs/qwen3-graph.xml) | `cuda` | `flash-graph` | `input_layout=packed`、`rope=cached` | CUDA Graph 基线预设 |
 | [`qwen3-graph-separate-qkv.xml`](configs/qwen3-graph-separate-qkv.xml) | `cuda` | `flash-graph` | `qkv=separate`，开启其余层融合优化 | 独立 QKV 对照实验 |
-| [`qwen3-graph-optimized.xml`](configs/qwen3-graph-optimized.xml) | `cuda` | `flash-graph` | `qkv=packed`、`rope=cached-fused`、`rms_norm=compiled`、`residual_norm=fused`、`mlp=packed` | 单卡 CUDA 最快预设 |
+| [`qwen3-graph-optimized.xml`](configs/qwen3-graph-optimized.xml) | `cuda` | `flash-graph` | `qkv=packed`、`rope=cached-fused`、`rms_norm=compiled`、`residual_norm=fused`、`mlp=packed` | 启用融合算子的单卡 CUDA Graph 预设 |
 | [`qwen3-graph-matched.xml`](configs/qwen3-graph-matched.xml) | `cuda` | `flash-graph` | 最大序列 256、4 槽位、64×16 页容量限制 | 跨引擎同容量服务对比 |
 | [`qwen3-mps.xml`](configs/qwen3-mps.xml) | `mps` | `sdpa` | `qkv=packed`、`rope=cached`、`mlp=packed` | Apple Metal (MPS) 优化预设 |
 | [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) | `mlx` | `sdpa` | `qkv=packed`、`rope=standard`、`mlp=packed` | Apple Silicon 原生 MLX 预设 |
@@ -96,22 +90,35 @@ python -m llm_inference_workshop.web --config configs/qwen3-cpu.xml
 | [`gemma3-1b.xml`](configs/gemma3-1b.xml) | `auto` | `sdpa` | `qkv=packed`、全局/局部混合双 RoPE | Gemma 3 1B 纯文本预设 |
 | [`inkling2-mini.xml`](configs/inkling2-mini.xml) | `auto` | `standard` | `qkv=separate`、`mlp=separate`、循环层结构 | Inkling-2-Mini NVFP4 MoE 预设 |
 
-## 实操实验指南
+</details>
 
-### 1. NVIDIA CUDA：对比 Eager Attention 与 CUDA Graph 解码
+## 实测结果
 
-请先安装与 Python、PyTorch、CUDA 版本匹配的 FlashAttention 2 wheel
-（[FlashAttention releases](https://github.com/Dao-AILab/flash-attention/releases)），再用基线配置启动 Playground：
+### Apple Silicon 上的 Qwen3-0.6B
 
-```bash
-python -m llm_inference_workshop.web --config configs/qwen3.xml
-```
+以下结果在 Apple M4 Max 上使用真实 `Qwen/Qwen3-0.6B` 检查点和 PyTorch 2.9.1。每一行比较相应工作负载优化前后的表现。
 
-1. 输入 `The capital of France is`，点击 **Add prompt** 添加 `The capital of Spain is`，将生成上限设为 **32** 并连续运行两次（第一次包含加载权重，以第二次热启动结果作为标准注意力基线）。
-2. 在管线图中点击 **Attention backend** 并切换为 **FlashAttention + CUDA graphs**，将视图切换至 **Decode** 查看 Graph 捕获与重放阶段；先热身运行一次完成捕获，再运行一次测速。
-3. 在 **Compare runs** 中重点观察 **TTFT** 与 **TPOT**。CUDA Graph 重放直接作用于每个 Decode 步，因此 TPOT 降幅最显著。源码参考：[Batched KV attention and replay](llm_inference_workshop/engine/decoding/cuda_graph.py#L59)。
+| 改动 | 工作负载与指标 | 优化前 → 优化后 |
+| --- | --- | ---: |
+| INT8 权重缩放 | MPS，28 个提示词 token，生成 32 个 token，端到端吞吐 | 8.51 → 57.11 tok/s |
+| 每组 64 个权重的 NF4 | 相同 MPS 工作负载，端到端吞吐 | 4.73 → 15.98 tok/s |
+| FP8 查表和缩放 | 相同 MPS 工作负载，端到端吞吐 | 5.54 → 12.80 tok/s |
+| N-gram 索引查找 | 4,096 token 历史，单次提案耗时 | 0.5829 → 0.0089 ms |
+| 共享权重与原位更新草稿缓存 | MPS，同模型作为草稿的 A/B 对照，生成 32 token 的总耗时 | 1,069.8 → 573.6 ms |
+| 分块 SnapKV | MPS，256 token、每块 64 token、窗口 128 token，Prefill 耗时 | 508.36 → 111.77 ms |
+| 分页注意力 | MPS，256 个提示词 token，页大小 16 token，原精度 KV，TPOT | 175.15 → 19.97 ms |
+| 分页注意力与 INT8 KV | 相同 MPS 工作负载，INT8 KV，TPOT | 170.36 → 36.71 ms |
 
-以下为单卡 **NVIDIA RTX 6000 Ada** 上 `Qwen/Qwen3-0.6B` 的实测演进数据（PyTorch 2.8，BF16，2 条 Prompt `[5, 19]` tokens，每条固定生成 32 tokens，5 次预热 + 30 次计时）：
+权重量化两轮采用各版本的调优设置。旧版用标准 RoPE、热身一次，优化后 MPS 用缓存 RoPE、热身三次。NF4 的 Prefill logits 与同设备 BF16 基线的余弦相似度从 0.819 提高到 0.948。SnapKV 修正分块保留预算后，KV 保留率从 26.56% 回到 51.56%，该次运行的缓存底层缓冲少占 25% 字节。短上下文分页注意力实测生成的 token ID 与 SDPA 一致。
+
+### CUDA 验证范围
+
+本轮 CUDA 改动覆盖输入校验、量化矩阵乘分派、融合 RMSNorm 和 Graph 配置。验证使用静态检查、CUDA FakeTensor 分派与形状检查，以及 CPU 数值对照。上表是 Apple Silicon 实测。本轮 NVIDIA 核函数、编译产物和 CUDA Graph 重放仍待实卡运行。 [CUDA 等价性测试](tests/test_cuda_optimization_and_parity.py)
+
+<details>
+<summary>NVIDIA RTX 6000 Ada 历史基线</summary>
+
+本轮改动之前的硬件实测。使用 PyTorch 2.8 和 BF16，两条提示词分别为 5 和 19 token，每条生成 32 token，预热 5 次并计时 30 批。
 
 | 优化里程碑配置 | TTFT P50 | TPOT P50 | Output tok/s |
 | --- | ---: | ---: | ---: |
@@ -122,17 +129,12 @@ python -m llm_inference_workshop.web --config configs/qwen3.xml
 | 批量 KV + `flash-graph` 图重放 | 14.56 ms | 3.75 ms | 487.09 |
 | 编译 RMSNorm/RoPE + 融合残差 + Packed SwiGLU | 15.94 ms | 2.18 ms | **761.21** |
 
-### 2. Apple Silicon：对比 CPU、PyTorch MPS SDPA 与原生 MLX
+</details>
 
-在 Mac 上使用 `bench.py` 直接测试三套预设：
+<details>
+<summary>CPU、MPS 和 MLX 预设历史实测</summary>
 
-```bash
-python bench.py --config configs/qwen3-cpu.xml --prompt "The capital of France is" --output-tokens 32
-python bench.py --config configs/qwen3-mps.xml --prompt "The capital of France is" --output-tokens 64
-python bench.py --config configs/qwen3-mlx.xml --prompt "The capital of France is" --output-tokens 64
-```
-
-以下为 **Apple M4 Max** 上 `Qwen/Qwen3-0.6B`（`"The capital of France is"`）的实测数据：
+测试机为 Apple M4 Max，提示词为 `The capital of France is`，批大小与生成上限见下表。在自己的机器上对比时，请用相同的 `--output-tokens` 参数。
 
 | 预设 / 后端 | 精度 | Batch | 输出 Tokens | TTFT | TPOT | Output tok/s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -143,49 +145,13 @@ python bench.py --config configs/qwen3-mlx.xml --prompt "The capital of France i
 | [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 1 | 64 | 8.04 ms | 4.31 ms | **228.95** |
 | [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 2 / 4 | 64 | 12.45 / 15.36 ms | — | **426.98 / 794.23** |
 
-### 3. 命令行推理、单模块消融与自动调优
+</details>
 
-```bash
-# 命令行批处理/单条推理（支持 --device、--rope、--graph-scope 覆盖 XML 配置）
-llm-inference-workshop --config configs/qwen3.xml --device auto --prompt "The capital of France is" --out -
+## 教程索引
 
-# 在优化预设基础上对比 packed vs separate QKV 性能差异
-python bench.py --compare-serving --launch-defaults --backends workshop \
-  --config configs/qwen3-graph-optimized.xml \
-  --selection 'separate-qkv:qkv_projection=separate' \
-  --prompt "The capital of France is" \
-  --extra-prompt "The capital of Spain is" \
-  --output-tokens 32 --warmup 3 --runs 10 --detailed
+首次阅读可以依次看[分块 Prefill](tutorials/prefill/chunked-prefill.md)、[分页 KV 分配](tutorials/kv-cache/paged-allocation.md) 和[贪心解码](tutorials/decode/greedy-decoding.md)。下表与 Playground 对应，覆盖 21 个主题下的 64 篇英文教程。
 
-# 在 CUDA 或 MPS 上自动搜索单卡最优层组合
-python tune.py --config configs/qwen3-mps.xml --device mps
-```
-
-对比结果中的 **TPOT P50** 与 **Output tok/s**，也可替换为 `--selection 'eager-rms:rms_norm=eager'`
-独立观察 TorchInductor 编译带来的加速。源码参考：[PackedQKVLinear](llm_inference_workshop/layers/projection.py#L6)、
-[RMSNorm](llm_inference_workshop/layers/transformer.py#L22)。
-
-## 硬件与功能支持矩阵
-
-| 功能 / 策略 | NVIDIA CUDA | Apple MPS | Apple MLX | CPU |
-| --- | --- | --- | --- | --- |
-| Attention (`standard`, `sdpa`, `paged`) | 支持 | 支持 | 仅 `standard`、`sdpa` | 支持 |
-| Attention (`flash`, `flash-graph`) | 支持（需 FA2 + CUDA） | 不支持 | 不支持 | 不支持 |
-| CUDA Graph Scope (`decoder`, `greedy`) | 支持（`flash-graph`） | 不支持 | 仅 `decoder` | 不支持 |
-| KV Cache (`contiguous`, `paged`) | 支持 | 支持 | 仅 `contiguous`（CoW） | 支持 |
-| 前缀复用 (`none`, `apc`, `radix`) | 支持 | 支持 | 支持 | 支持 |
-| 权重量化 (`int8` / `int4` / `fp8`) 与 INT8 KV Cache | 支持 | 支持 | 不支持 | 支持 |
-| 模型家族 (PyTorch) | `qwen2`、`qwen3`、`qwen3_moe`、`llama`、`mistral`、`gemma2`、`gemma3_text`、`inkling2_loop` | 与 CUDA 一致 | `qwen2`、`qwen3`、`llama`、`mistral` | 与 CUDA 一致 |
-| RoPE (`standard`, `cached`) | 支持 | 支持 | 支持 | 支持 |
-| RoPE (`cached-fused`, `cached-qk-fused`) | 支持 | 回退 Eager | 不支持 | 回退 Eager |
-| RMSNorm (`compiled`) / Residual (`fused`) | 支持 | 回退 Eager | 不支持（仅 `eager` / `separate`） | 回退 Eager |
-| SwiGLU MLP (`separate`, `packed`) | 支持 | 支持 | 支持 | 支持 |
-| 多卡并行 (`tensor`, `pipeline`, `expert`, `context`) | 支持（`torchrun` / 多 GPU） | 仅 `single-gpu` | 仅 `single-gpu` | 仅 `single-gpu` |
-| Web 内存遥测 (`Peak` / `Mean MiB`) | 支持（`torch.cuda`） | 支持（`torch.mps` 采样） | 支持（`mx.get_peak_memory`） | 不可用 |
-
-## 教程导航（21 个主题共 64 篇英文交互教程）
-
-Playground 管线图中的每个可点击节点与阶段都会直接跳转到以下对应教程（通过 `/tutorials/<topic>/<guide>.md` 提供渲染页面）：
+### 请求与模型执行
 
 | 阶段 / 模块 | 教程列表 |
 | --- | --- |
@@ -193,26 +159,38 @@ Playground 管线图中的每个可点击节点与阶段都会直接跳转到以
 | **前缀复用 (Prefix Reuse)** | [No Reuse](tutorials/prefix-reuse/no-reuse.md) · [Hash-Based APC](tutorials/prefix-reuse/hash-based-apc.md) · [Radix Tree](tutorials/prefix-reuse/radix-tree.md) |
 | **输入布局 (Input Layout)** | [Dense Tokens](tutorials/input-layout/dense-tokens.md) · [Packed Tokens](tutorials/input-layout/packed-tokens.md) |
 | **并行策略 (Parallelism)** | [Single GPU](tutorials/parallelism/single-gpu.md) · [Tensor Parallel](tutorials/parallelism/tensor-parallel.md) · [Pipeline Parallel](tutorials/parallelism/pipeline-parallel.md) · [Expert Parallel](tutorials/parallelism/expert-parallel.md) · [Context Parallel](tutorials/parallelism/context-parallel.md) |
-| **权重量化 (Weight Quantization)** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) · [INT4 Weights](tutorials/weight-quantization/int4-weights.md) · [FP8 Weights](tutorials/weight-quantization/fp8-weights.md) |
-| **Prefill 阶段** | [Chunked Prefill](tutorials/prefill/chunked-prefill.md) · [Standard Attention](tutorials/prefill/standard-attention.md) · [FlashAttention](tutorials/prefill/flash-attention.md) · [Paged Attention](tutorials/prefill/paged-attention.md) |
-| **Prefill 压缩** | [Original Prefill](tutorials/prefill-compression/original-prefill.md) · [Sink + Window](tutorials/prefill-compression/sink-window.md) · [SnapKV Pooling](tutorials/prefill-compression/snapkv.md) · [FastV Token Pruning](tutorials/prefill-compression/fastv.md) |
-| **Decode 阶段** | [Greedy Decoding](tutorials/decode/greedy-decoding.md) · [CUDA Graph Decoding](tutorials/decode/cuda-graph-decoding.md) |
-| **解码策略 (Decoding)** | [Normal Greedy](tutorials/decoding/normal-decoding.md) · [N-gram Lookup](tutorials/decoding/ngram-speculation.md) · [Draft Model](tutorials/decoding/draft-model-speculation.md) · [Tree Speculation](tutorials/decoding/tree-speculation.md) · [Medusa Heads](tutorials/decoding/medusa-heads.md) · [EAGLE Draft Head](tutorials/decoding/eagle-draft-head.md) |
 | **词嵌入与输出头** | [Dense Embedding](tutorials/embedding/dense-embedding.md) · [Vocab Parallel Embedding](tutorials/embedding/vocab-parallel-embedding.md) · [Dense LM Head](tutorials/lm-head/dense-lm-head.md) · [Vocab Parallel LM Head](tutorials/lm-head/vocab-parallel-lm-head.md) |
-| **CUDA Graph 作用域** | [Decoder Forward](tutorials/cuda-graph-scope/decoder-forward.md) · [Decoder + LM Head + Greedy](tutorials/cuda-graph-scope/decoder-with-lm-head-and-greedy-selection.md) |
 | **RMSNorm 与残差融合** | [Eager RMSNorm](tutorials/rms-norm/eager-rms-norm.md) · [Compiled RMSNorm](tutorials/rms-norm/compiled-rms-norm.md) · [Separate Add + Norm](tutorials/residual-norm/separate-add-and-norm.md) · [Fused Add + Norm](tutorials/residual-norm/fused-add-and-norm.md) |
 | **QKV 与输出投影** | [Separate QKV](tutorials/qkv-projection/separate-qkv.md) · [Packed QKV](tutorials/qkv-projection/packed-qkv.md) · [Tensor Parallel QKV](tutorials/qkv-projection/tensor-parallel-qkv.md) · [Dense Linear](tutorials/output-projection/dense-linear.md) · [Row Parallel Linear](tutorials/output-projection/row-parallel-linear.md) |
 | **Q/K Norm 与 RoPE** | [On-Demand RoPE](tutorials/rope/on-demand-rope.md) · [Cached RoPE](tutorials/rope/cached-rope.md) · [Cached Fused RoPE](tutorials/rope/cached-fused-rope.md) · [Cached Fused Q/K Norm + RoPE](tutorials/rope/cached-fused-qk-norm-and-rope.md) |
-| **注意力后端 (Attention)** | [Standard Attention](tutorials/attention/standard-attention.md) · [PyTorch SDPA Attention](tutorials/attention/sdpa-attention.md) · [FlashAttention](tutorials/attention/flash-attention.md) · [FlashAttention + CUDA Graphs](tutorials/attention/flash-attention-with-cuda-graphs.md) · [Paged Attention](tutorials/attention/paged-attention.md) |
-| **KV Cache 与量化** | [Contiguous Allocation](tutorials/kv-cache/contiguous-allocation.md) · [Paged Allocation](tutorials/kv-cache/paged-allocation.md) · [Original Precision](tutorials/kv-cache-quantization/original-precision.md) · [INT8 KV Cache](tutorials/kv-cache-quantization/int8-kv-cache.md) |
 | **SwiGLU MLP** | [Separate Gate and Up](tutorials/swiglu-mlp/separate-gate-and-up.md) · [Packed Gate and Up](tutorials/swiglu-mlp/packed-gate-and-up.md) · [Tensor Parallel SwiGLU](tutorials/swiglu-mlp/tensor-parallel-swiglu.md) |
 
-## 测试与开源协议
+### Prefill、注意力与缓存
 
-运行离线合成模型与回归测试套件（未安装 `mlx` 时相关测试会自动跳过）：
+| 阶段 / 模块 | 教程列表 |
+| --- | --- |
+| **Prefill 阶段** | [Chunked Prefill](tutorials/prefill/chunked-prefill.md) · [Standard Attention](tutorials/prefill/standard-attention.md) · [FlashAttention](tutorials/prefill/flash-attention.md) · [Paged Attention](tutorials/prefill/paged-attention.md) |
+| **注意力后端 (Attention)** | [Standard Attention](tutorials/attention/standard-attention.md) · [PyTorch SDPA Attention](tutorials/attention/sdpa-attention.md) · [FlashAttention](tutorials/attention/flash-attention.md) · [FlashAttention + CUDA Graphs](tutorials/attention/flash-attention-with-cuda-graphs.md) · [Paged Attention](tutorials/attention/paged-attention.md) |
+| **KV Cache 与量化** | [Contiguous Allocation](tutorials/kv-cache/contiguous-allocation.md) · [Paged Allocation](tutorials/kv-cache/paged-allocation.md) · [Original Precision](tutorials/kv-cache-quantization/original-precision.md) · [INT8 KV Cache](tutorials/kv-cache-quantization/int8-kv-cache.md) |
+| **Prefill 压缩** | [Original Prefill](tutorials/prefill-compression/original-prefill.md) · [Sink + Window](tutorials/prefill-compression/sink-window.md) · [SnapKV Pooling](tutorials/prefill-compression/snapkv.md) · [FastV Token Pruning](tutorials/prefill-compression/fastv.md) |
+
+### 解码与权重存储
+
+| 阶段 / 模块 | 教程列表 |
+| --- | --- |
+| **Decode 阶段** | [Greedy Decoding](tutorials/decode/greedy-decoding.md) · [CUDA Graph Decoding](tutorials/decode/cuda-graph-decoding.md) |
+| **解码策略 (Decoding)** | [Normal Greedy](tutorials/decoding/normal-decoding.md) · [N-gram Lookup](tutorials/decoding/ngram-speculation.md) · [Draft Model](tutorials/decoding/draft-model-speculation.md) · [Tree Speculation](tutorials/decoding/tree-speculation.md) · [Medusa Heads](tutorials/decoding/medusa-heads.md) · [EAGLE Draft Head](tutorials/decoding/eagle-draft-head.md) |
+| **CUDA Graph 作用域** | [Decoder Forward](tutorials/cuda-graph-scope/decoder-forward.md) · [Decoder + LM Head + Greedy](tutorials/cuda-graph-scope/decoder-with-lm-head-and-greedy-selection.md) |
+| **权重量化 (Weight Quantization)** | [Original Precision](tutorials/weight-quantization/original-precision.md) · [INT8 Weights](tutorials/weight-quantization/int8-weights.md) · [INT4 Weights](tutorials/weight-quantization/int4-weights.md) · [FP8 Weights](tutorials/weight-quantization/fp8-weights.md) |
+
+## 验证
+
+在仓库根目录运行单元和集成测试。Apple Silicon 上安装 `mlx` 扩展后可一并运行原生后端测试。
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-[MIT license](LICENSE) · [Third-party notices](NOTICE.md)
+测试也会核对 64 篇教程与 Playground 链接、打包数据是否一致，并通过 Web 服务逐篇验证渲染。
+
+[MIT 开源协议](LICENSE) · [第三方声明](NOTICE.md)

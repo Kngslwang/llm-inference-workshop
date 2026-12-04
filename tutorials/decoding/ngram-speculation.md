@@ -48,6 +48,8 @@ exact greedy token at the first mismatch, outputs match `normal` decoding 100%.
 - `llm_inference_workshop/web/inference.py` computes per-run and batch
   `acceptance_rate` and `tokens_per_step` metrics.
 
+Each request indexes prior suffix positions as tokens arrive. In the 4,096-token lookup microbenchmark, a call took 0.0089 ms with the index, compared with 0.5829 ms for the earlier scan. This measures the proposer. Generated tokens per second also depend on how often the target accepts proposals. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+
 ## Try It in the Workshop
 
 1. Run the N-gram speculative preset directly from the repository:

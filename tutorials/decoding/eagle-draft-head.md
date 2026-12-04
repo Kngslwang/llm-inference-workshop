@@ -36,12 +36,14 @@ Cache alignment:   commit_steps([last_tok, d_1 .. d_a], [h_prior, h(last_tok), .
 | `_EagleDecoderLayer` | 1-layer causal GQA + SwiGLU head block | `llm_inference_workshop/engine/decoding/speculative.py` |
 | `EagleHeadAdapter` | Feature fusion `fc`, norm, RoPE & KV sync | `llm_inference_workshop/engine/decoding/speculative.py` |
 | Verification alignment | `verify_linear` + `commit_steps` coupling | `llm_inference_workshop/engine/runner.py` |
-| Checkpointing | Loads `config.json` + `eagle_head.safetensors` | `llm_inference_workshop/models/checkpoint.py` |
+| Checkpointing | Loads `config.json` + `eagle_head.safetensors` | `llm_inference_workshop/engine/decoding/speculative.py` |
 
 - `EagleHeadAdapter` executes on its own `ContiguousKVCache` using `standard` or
   `sdpa` attention even when the target model runs `paged` attention (`_head_attention_kernel`).
 - Per-request EAGLE caches are reclaimed automatically on completion or error in
   `InferenceEngine.cancel()` and `close()`.
+
+The target can reuse a prefix via Hash-based APC or Radix. The EAGLE cache belongs to the request and advances on verified tokens with their logical positions. Compatibility tests use heads derived from target weights to check the interfaces. Use a trained head to evaluate acceptance and speed.
 
 ## Try It in the Workshop
 
@@ -57,9 +59,7 @@ Cache alignment:   commit_steps([last_tok, d_1 .. d_a], [h_prior, h(last_tok), .
 
 ## Constraints and Trade-offs
 
-- **High deep-step acceptance:** Autoregressive conditioning on both continuous
-  target features and exact sampled tokens avoids multi-token ambiguity better
-  than independent Medusa heads.
+- EAGLE conditions each new proposal on the token and preceding feature vector. Acceptance depends on the head and workload.
 - **Minimal parameter count:** Shares target token embeddings and `lm_head`,
   storing only the fusion projection (`2H -> H`), one layer, and one RMSNorm.
 - **Sequential draft pass:** Generating `K` candidates requires `K` tiny

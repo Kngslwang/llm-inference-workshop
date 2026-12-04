@@ -48,6 +48,8 @@ almost purely memory-bandwidth bound on loading transformer weights and cached K
 - Each normal decode event emits `decode_steps=1` while prefill completion emits
   `decode_steps=0`, providing a clean `1.0 tok/step` baseline metric.
 
+A stop token can take a decode step without adding a visible output token. The web metrics count that step in `decode_steps` and count only emitted tokens in `decode_emitted_tokens`. This keeps tokens per step interpretable for early EOS and mixed-length batches.
+
 ## Try It in the Workshop
 
 1. Run baseline greedy generation from the CLI:

@@ -24,16 +24,18 @@ Prefix fork(32):   parent & child share buffers; layer ∈ _shared ─► fresh 
 | Implementation | Backing Storage Layout | Growth & CoW Mechanism |
 | --- | --- | --- |
 | `ContiguousKVCache` | 2 tensors (`K, V`), `[B, H_kv, cap, D]` per layer | `max(end, 2 × cap, 64)` doubling; `_shared` CoW on `fork` |
-| `QuantizedKVCache` | 4 tensors (`k_i8, k_scale, v_i8, v_scale`) per layer | Same doubling + `_shared` CoW; FP32 scales `[B, H_kv, cap, 1]` |
+| `QuantizedKVCache` | 4 tensors (`k_i8, k_scale, v_i8, v_scale`) per layer | Same doubling + `_shared` CoW; BF16 or FP32 scales `[B, H_kv, cap, 1]` |
 | `MLXKVCache` | 2 `mx.array` (`mx.zeros`), `[B, H_kv, cap, D]` per layer | `max(end, 2 × cap, 64)` doubling; `_shared` CoW on `fork` |
 | `DecodeSlot` (`flash-graph`) | Shared `GraphDecoder.storage` `[2, L, slots, cap, H_kv, D]` | Preallocated arena (`reserve`); no dynamic doubling |
 
 ## Implementation in This Codebase
 
 - `llm_inference_workshop/engine/kv_cache/contiguous.py`: Implements `ContiguousKVCache` (`get_seq_length`, `update`, `truncate`, `fork`, `close`), verifying storage pointer ownership via `untyped_storage().data_ptr()` before mutating in place.
-- `llm_inference_workshop/engine/compression/kv.py`: Subclasses `ContiguousKVCache` in `QuantizedKVCache` to store symmetric `int8` keys/values plus `[..., 1]` FP32 per-token-head scales while preserving CoW `fork` and doubling reuse.
+- `llm_inference_workshop/engine/compression/kv.py`: Subclasses `ContiguousKVCache` in `QuantizedKVCache` to store symmetric `int8` keys/values plus `[..., 1]` activation-dependent per-token-head scales while preserving CoW `fork` and doubling reuse.
 - `llm_inference_workshop/engine/mlx_backend.py`: Implements `MLXKVCache` with identical capacity-doubling and `_shared` CoW logic for Apple Silicon MLX.
 - `llm_inference_workshop/engine/runner.py`: Chooses `QuantizedKVCache` or `ContiguousKVCache` when `kv_cache="contiguous"` (or `GraphDecoder.reserve` under `flash-graph`, or `ContextKVCache` under `parallelism="context"`), and sets `BatchScheduler` capacity to `max_cache_pages * page_size` tokens (`prompt_len + max_new_tokens` reserved per request).
+
+After large prefill evictions, `keep_indices` can replace oversized backing buffers with smaller ones and free capacity. A truncated copy-on-write fork keeps the shared prefix valid.
 
 ## Try It in the Workshop
 

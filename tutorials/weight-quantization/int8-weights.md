@@ -1,85 +1,54 @@
-# INT8 Weights
+# INT8 Weight Compression
 
 ## Overview
 
-INT8 weight compression (`weight_quantization="int8"`) applies post-load symmetric per-row weight-only quantization to every `nn.Linear` and `nn.Embedding` module.
-Weights are stored as `torch.int8` with one `torch.float32` scale factor per output row while activations stay in floating point, cutting weight memory roughly in half relative to BF16/FP16 (~4× vs. FP32).
+Runtime INT8 quantization replaces floating-point weight rows with signed bytes and row
+scales. This reduces resident weight memory. Keep prompt length, output limit, and model fixed
+when you compare it with original precision.
 
 ## How It Works
 
-`quantize_model(model)` converts weights on CPU before `model.to(device)`.
-For each tensor of shape `(out_features, in_features)` (or `(vocab_size, hidden_size)` for embeddings), `quantize(tensor)` in `llm_inference_workshop/engine/compression/kv.py` computes per-row symmetric scales along `dim=-1`:
+1. Compute a scale from the largest absolute weight in each row.
+2. Round the scaled weights into `[-127, 127]` and store them as INT8.
+3. For BF16 and FP32 activations, the reference path multiplies by the converted INT8 weights and applies row scales to the output. For FP16, it applies the scale before multiplication to avoid overflowing the unscaled result.
+4. On supported CUDA shapes and hardware, the compiled INT8 matmul path quantizes activations per row, multiplies INT8 matrices, then rescales the result.
 
 ```text
-data   = weight.detach().float()
-scale  = (data.abs().amax(dim=-1, keepdim=True) / 127).clamp_min(torch.finfo(torch.float32).tiny)
-values = (data / scale).round().clamp(-127, 127).to(torch.int8)
-dequantize(values, scale, dtype) = (values.float() * scale).to(dtype)
+Weight row → row scale + INT8 values
+Decode input × converted INT8 rows → apply output scales → logits
 ```
 
-For a row of width `K`, BF16 requires `2K` bytes whereas `WeightRows` uses `K + 4` bytes (`values` in `int8` + `scales` in `float32`), saving `(K - 4) / (2K)` (~49.8% when `K = 1024`).
-
-```text
-Load SafeTensors (CPU) ─► quantize_model(model)
-                             ├─ by_weight[id(w)] deduplicates tied embed_tokens & lm_head
-                             ├─ nn.Embedding ─► Int8Embedding (row gather -> dequantize)
-                             └─ nn.Linear / PackedQKVLinear ─► Int8Linear
-                                  └─ forward(): split rows by chunk=8192 -> dequantize -> F.linear
-```
-
-`Int8Linear.forward(hidden)` processes rows in slices of `chunk = 8192` so a large vocabulary `lm_head` (`vocab_size = 151936` on `Qwen/Qwen3-0.6B`) never dequantizes its entire floating-point matrix at once; each slice dequantizes to `hidden.dtype`, runs `F.linear`, and concatenates along `dim=-1` (splitting by `self.widths` when wrapping `PackedQKVLinear`).
+The runtime splits large output projections into blocks of up to 65,536 rows. For a tied head
+and embedding, both modules share the same quantized weight rows. Embedding lookup expands
+only the selected rows.
 
 ## Implementation in This Codebase
 
-- `llm_inference_workshop/engine/compression/__init__.py`: stores `CompressionConfig(weight_quantization="int8")`.
-- `llm_inference_workshop/engine/compression/weights.py`: implements `WeightRows`, `Int8Linear`, `Int8Embedding`, and `quantize_model()` (deduplicating tied weights via `by_weight = {}` while keeping `original_parameters` alive until all aliases resolve).
-- `llm_inference_workshop/engine/compression/kv.py`: defines the shared `quantize()` and `dequantize()` helpers used for both weights and KV cache tensors.
-- `llm_inference_workshop/engine/decoding/greedy.py`: `load_model()` runs `quantize_model(model)` before transferring the model to `device` (or `place_pipeline`) and skips re-tying `lm_head.weight = embed_tokens.weight` since `WeightRows` is already shared.
-- `llm_inference_workshop/web/inference.py`: includes `weight_quantization` in `InferenceService.prepare()`'s `model_key` so toggling weight quantization triggers a model reload.
+| Component | Role |
+| --- | --- |
+| `WeightRows` | Stores the quantized values and scales |
+| `Int8Linear` | Runs the dtype-native reference or eligible CUDA path |
+| `Int8Embedding` | Gathers and expands token rows |
+| `load_model` | Validates MLP and sharding choices before converting weights |
+
+See [weight
+modules](https://github.com/Kngslwang/llm-inference-workshop/blob/main/llm_inference_workshop/engine/compression/weights.py)
+and [model
+loading](https://github.com/Kngslwang/llm-inference-workshop/blob/main/llm_inference_workshop/engine/decoding/greedy.py).
 
 ## Try It in the Workshop
 
-Launch the Web Playground with `configs/qwen3.xml` (which already uses `mlp=separate` and `parallelism=single-gpu`; `configs/qwen3-cpu.xml` works on CPU):
-
 ```bash
-python -m llm_inference_workshop.web --config configs/qwen3.xml
+python -m llm_inference_workshop.web --config configs/qwen3-mps.xml
 ```
 
-1. Run twice with **Weight compression** on **Original precision** (keep the second warm run as baseline).
-2. Under **Batch construction & model runner**, click **Weight compression** -> **INT8 weights**.
-3. Click **Run inference** (the UI shows `"Loading selected layers…"` while quantizing on CPU and moving `int8` buffers to device), run a second warm pass, and inspect **Compare runs**.
-
-To configure INT8 weights via XML (for `llm-inference-workshop --config ...`) or compare GPU memory and speed via `bench.py`:
-
-```xml
-<llm-inference-workshop>
-    <model_id>Qwen/Qwen3-0.6B</model_id>
-    <device>cuda</device>
-    <weight_quantization>int8</weight_quantization>
-    <mlp>separate</mlp>
-    <max_new_tokens>64</max_new_tokens>
-</llm-inference-workshop>
-```
-
-```bash
-python bench.py --compare-serving --launch-defaults --backends workshop \
-  --config configs/qwen3.xml \
-  --selection 'int8-weights:weight_quantization=int8' \
-  --prompt "The capital of France is" \
-  --output-tokens 64 --warmup 2 --runs 5 --gpu-metrics-device 0 --detailed
-```
-
-Note that `bench.py --config` without `--compare-serving` rejects non-default `compression` via `require_layer_runtime()`, and starting from a `mlp=packed` preset like `configs/qwen3-mps.xml` requires passing `mlp=separate,weight_quantization=int8` in `--selection`.
-Compare against **Original precision**:
-- **Peak memory / Mean memory**: drops sharply (~45–50% weight savings vs. BF16; ~75% vs. FP32 on CPU).
-- **TTFT / TPOT**: increases because this reference PyTorch path dequantizes `int8` weights to `hidden.dtype` before calling `F.linear` rather than executing fused W8A16 GEMM kernels.
-- **reused_tokens**: unaffected (`0` unless **Prefix reuse** is enabled).
+1. Select **Separate gate + up** and run with **Original precision**.
+2. Switch to **INT8 weights**, warm up to reload the model, then repeat the same run.
+3. Compare latency, throughput and **Peak MiB**. Judge answer changes on representative prompts.
 
 ## Constraints and Trade-offs
 
-- **Layer & parallelism restrictions (`llm_inference_workshop/engine/runner.py`)**: `InferenceEngine.validate()` enforces `INT8 weights require unsharded layers and a separate gate/up MLP`, rejecting `parallelism=tensor`, `parallelism=expert`, any `tensor_parallel`/`vocab_parallel`/`row_parallel` layer selection, and `mlp=packed` (`pipeline` placement remains allowed). `attention=flash-graph` also forbids `weight_quantization`.
-- **MLX & UI enforcement (`llm_inference_workshop/engine/mlx_backend.py`, `llm_inference_workshop/web/static/app.js`)**: MLX rejects `weight_quantization="int8"` (`"PyTorch only"` in the Playground dropdown). Selecting **INT8 weights** in the UI while `flash-graph` is active downgrades **Attention backend** to `flash`.
-- **Trade-off**: halves resident weight memory (while bounding peak LM-head dequantization via `chunk = 8192`) with minor rounding error, at the cost of extra per-forward dequantization work and incompatibility with `PackedSwiGLU` and CUDA graphs.
-- **References**:
-  - Dettmers et al., *LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale* (NeurIPS 2022).
-  - Lin et al., *AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration* (MLSys 2024).
+- Qwen3-0.6B on an Apple M4 Max improved from 8.51 to 57.11 tokens/s across the tuned revisions,
+  with a 28-token prompt and 32 generated tokens. The optimized weights occupied 569.45 MiB and the prefill cosine against dense BF16 was 0.99909. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+- Use PyTorch, unsharded layers and a separate gate/up MLP. Select eager attention for CUDA weight compression.
+- CUDA INT8 has local dispatch and numerical coverage. A physical NVIDIA run is still needed to measure kernel throughput. [CUDA parity tests](https://github.com/Kngslwang/llm-inference-workshop/blob/main/tests/test_cuda_optimization_and_parity.py)
