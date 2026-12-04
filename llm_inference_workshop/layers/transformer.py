@@ -16,7 +16,8 @@ def _rms_norm_math(hidden, weight, eps, *, unit_offset: bool = False):
     norm = fp32 * (fp32.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
     if unit_offset:
         return (norm * (1.0 + weight.float())).to(hidden.dtype)
-    return weight * norm.to(hidden.dtype)
+    weight_t = weight if weight.dtype == hidden.dtype else weight.to(hidden.dtype)
+    return weight_t * norm.to(hidden.dtype)
 
 
 def _unit_rms_norm_math(hidden, weight, eps):
@@ -83,9 +84,17 @@ class RMSNorm(nn.Module):
 
     def add_and_normalize(self, hidden, residual):
         if self.unit_offset:
-            fused = _compiled_add_unit_rms_norm if hidden.is_cuda else _add_unit_rms_norm
+            fused = (
+                _compiled_add_unit_rms_norm
+                if self.use_compiled and hidden.is_cuda
+                else _add_unit_rms_norm
+            )
         else:
-            fused = _compiled_add_rms_norm if hidden.is_cuda else _add_rms_norm
+            fused = (
+                _compiled_add_rms_norm
+                if self.use_compiled and hidden.is_cuda
+                else _add_rms_norm
+            )
         return fused(hidden, residual, self.weight, self.eps)
 
 

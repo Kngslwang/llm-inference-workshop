@@ -27,6 +27,11 @@ class SinkWindowCompressor:
         if sink_tokens < 1 or window_tokens < 1:
             raise ValueError("sink_tokens and window_tokens must be positive")
         evicted = 0
+        keep_sink_window = getattr(cache, "keep_sink_window", None)
+        if keep_sink_window is not None:
+            for layer_idx in range(num_layers):
+                evicted += keep_sink_window(layer_idx, sink_tokens, window_tokens)
+            return evicted
         limit = sink_tokens + window_tokens
         for layer_idx in range(num_layers):
             seq_len = cache.get_seq_length(layer_idx)
@@ -53,26 +58,38 @@ class SnapKVCompressor:
         softcap: Optional[float] = None,
         pooling_kernel: int = 5,
     ) -> int:
-        if query.size(-2) <= 1 or not 0.0 < keep_ratio <= 1.0:
+        if query.size(-2) < 1 or not 0.0 < keep_ratio <= 1.0:
             return 0
         if sink_tokens < 1 or window_tokens < 1:
             raise ValueError("sink_tokens and window_tokens must be positive")
-        keys = cache.get_keys(layer_idx, dtype=query.dtype)
-        if keys is None:
+        key_len = cache.get_seq_length(layer_idx)
+        if key_len == 0:
             return 0
-        key_len = keys.size(-2)
+        logical_len = cache.get_logical_length(layer_idx) if hasattr(cache, "get_logical_length") else key_len
         obs = min(window_tokens, query.size(-2), key_len)
         prefix_len = key_len - obs
-        budget = max(sink_tokens + obs, int(round(key_len * keep_ratio)))
+        budget = max(sink_tokens + obs, int(round(logical_len * keep_ratio)))
         if prefix_len <= sink_tokens or budget >= key_len:
             return 0
 
+        mid_budget = min(prefix_len - sink_tokens, max(0, budget - sink_tokens - obs))
+        if mid_budget == 0:
+            keep_sink_window = getattr(cache, "keep_sink_window", None)
+            if keep_sink_window is not None:
+                return keep_sink_window(layer_idx, sink_tokens, obs)
+            return cache.keep_indices(layer_idx, [*range(sink_tokens), *range(prefix_len, key_len)])
+
+        keys = cache.get_keys(layer_idx, dtype=query.dtype)
+        if keys is None:
+            return 0
         k_prefix = _repeat_kv_heads(keys[..., :prefix_len, :], query.size(1))
         q_obs = query[..., -obs:, :]
-        logits = (q_obs.float() @ k_prefix.float().transpose(-1, -2)) * scale
+        logits = (q_obs @ k_prefix.transpose(-1, -2)) * scale
         if softcap is not None:
-            logits = torch.tanh(logits / softcap) * softcap
-        importance = torch.softmax(logits, dim=-1).mean(dim=(0, 1, 2))
+            logits = torch.tanh(logits.float() / softcap) * softcap
+            importance = torch.softmax(logits, dim=-1).mean(dim=(0, 1, 2))
+        else:
+            importance = torch.softmax(logits, dim=-1, dtype=torch.float32).mean(dim=(0, 1, 2))
         if pooling_kernel > 1 and prefix_len >= 3:
             k_sz = min(pooling_kernel, prefix_len if prefix_len % 2 == 1 else prefix_len - 1)
             if k_sz >= 3:
@@ -81,12 +98,10 @@ class SnapKVCompressor:
                 ).view(-1)
 
         mid_scores = importance[sink_tokens:prefix_len]
-        mid_budget = min(int(mid_scores.numel()), max(0, budget - sink_tokens - obs))
-        top_mid = (
-            (torch.topk(mid_scores, k=mid_budget).indices + sink_tokens).tolist()
-            if mid_budget > 0 else []
-        )
-        kept = sorted([*range(sink_tokens), *top_mid, *range(prefix_len, key_len)])
+        if mid_scores.device.type != "cpu":
+            mid_scores = mid_scores.cpu()
+        top_mid = (torch.topk(mid_scores, k=mid_budget, sorted=False).indices + sink_tokens).sort().values.tolist()
+        kept = [*range(sink_tokens), *top_mid, *range(prefix_len, key_len)]
         return cache.keep_indices(layer_idx, kept)
 
 
@@ -144,8 +159,13 @@ class PrefillCompressionContext:
     keep_ratio: float
     prune_after_layer: int
     is_first_chunk: bool = True
+    total_prompt_tokens: Optional[int] = None
+    chunk_start: int = 0
+    chunk_end: Optional[int] = None
+    obs_queries: Optional[dict[int, Tensor]] = None
     fastv_scores: Optional[Tensor] = None
     pending_layer_eviction: int = 0
+    fastv_kept_positions: Optional[list[int]] = None
     pruned_tokens: int = 0
     evicted_kv_tokens: int = 0
 
@@ -160,11 +180,28 @@ class PrefillCompressionContext:
         scale: float,
         softcap: Optional[float] = None,
     ) -> None:
-        if query.size(-2) <= 1:
-            return
         if self.strategy is PrefillCompressionStrategy.SNAPKV and cache is not None:
+            total_tokens = query.size(-2) if self.total_prompt_tokens is None else self.total_prompt_tokens
+            chunk_end = query.size(-2) if self.chunk_end is None else self.chunk_end
+            obs_target = min(self.window_tokens, total_tokens)
+            obs_start = max(0, total_tokens - obs_target)
+            if chunk_end <= obs_start:
+                return
+            if chunk_end < total_tokens:
+                if self.obs_queries is not None:
+                    overlap = min(query.size(-2), chunk_end - obs_start)
+                    if overlap > 0:
+                        tail = query[..., -overlap:, :].detach()
+                        prev = self.obs_queries.get(layer_idx)
+                        self.obs_queries[layer_idx] = tail if prev is None else torch.cat((prev, tail), dim=-2)
+                return
+            obs_query = query
+            if self.obs_queries is not None and layer_idx in self.obs_queries:
+                obs_query = torch.cat((self.obs_queries.pop(layer_idx), query), dim=-2)
+            if obs_query.size(-2) > obs_target:
+                obs_query = obs_query[..., -obs_target:, :]
             self.evicted_kv_tokens += SnapKVCompressor.score_and_compress_layer(
-                query,
+                obs_query,
                 cache,
                 layer_idx,
                 scale=scale,
@@ -174,6 +211,8 @@ class PrefillCompressionContext:
                 softcap=softcap,
             )
         elif self.strategy is PrefillCompressionStrategy.FASTV:
+            if query.size(-2) <= 1:
+                return
             if layer_idx == self.prune_after_layer:
                 self.fastv_scores = FastVTokenPruner.compute_chunk_scores(
                     query,
@@ -183,7 +222,11 @@ class PrefillCompressionContext:
                     softcap=softcap,
                 )
             elif layer_idx > self.prune_after_layer and self.pending_layer_eviction > 0 and cache is not None:
-                cache.record_eviction(layer_idx, self.pending_layer_eviction)
+                cache.record_eviction(
+                    layer_idx,
+                    self.pending_layer_eviction,
+                    kept_positions=self.fastv_kept_positions,
+                )
                 self.evicted_kv_tokens += self.pending_layer_eviction
 
     def consume_fastv_keep(self, seq_len: int) -> Optional[Tensor]:
@@ -197,9 +240,12 @@ class PrefillCompressionContext:
             keep_ratio=self.keep_ratio,
         )
         if keep.numel() >= seq_len:
+            self.pending_layer_eviction = 0
+            self.fastv_kept_positions = None
             return None
         dropped = seq_len - int(keep.numel())
         self.pending_layer_eviction = dropped
+        self.fastv_kept_positions = [self.chunk_start + int(i) for i in keep.tolist()]
         self.pruned_tokens += dropped
         return keep
 
@@ -226,6 +272,8 @@ def maybe_prune_decoder_state(
         residual = residual.index_select(1, keep_dev.to(residual.device))
     if cache_position is not None:
         cache_position = cache_position.index_select(-1, keep_dev.to(cache_position.device))
+        pos_row = cache_position[0] if cache_position.ndim > 1 else cache_position
+        metadata.fastv_kept_positions = [int(p) for p in pos_row.reshape(-1).tolist()]
     if attention_mask is not None:
         mask_idx = keep_dev.to(attention_mask.device)
         if attention_mask.size(-1) == old_seq:

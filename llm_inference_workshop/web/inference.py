@@ -370,7 +370,7 @@ class InferenceService:
                     run.decode_steps += getattr(event, "decode_steps", 0)
                     if not run.prefill_done:
                         run.prefill_done = True
-                    elif event.token_id is not None:
+                    else:
                         run.decode_emitted_tokens += 1
                     if event.finished:
                         run.finished_ms = arrived

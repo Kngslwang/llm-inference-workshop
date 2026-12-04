@@ -8,6 +8,7 @@ from tests import mps_available
 from llm_inference_workshop.engine.attention.online import paged_attention
 from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
 from llm_inference_workshop.engine.attention.standard import standard_attention
+from llm_inference_workshop.engine.compression.kv import QuantizedKVCache, dequantize
 from llm_inference_workshop.engine.kv_cache.contiguous import ContiguousKVCache
 from llm_inference_workshop.engine.kv_cache.paged import PagePool, PagedKVCache
 from llm_inference_workshop.engine.prefix.reuse import HashPrefixCache, RadixPrefixCache
@@ -334,6 +335,191 @@ class PagedAndPrefixCacheTest(unittest.TestCase):
         self.assertTrue(torch.allclose(out_v, v, atol=0.1))
         cache.close()
         self.assertEqual(pool.live[0], 0)
+
+    def test_keep_indices_physical_buffer_shrinking_and_post_shrink_growth(self):
+        torch.manual_seed(11)
+        for cache_cls in (ContiguousKVCache, QuantizedKVCache):
+            with self.subTest(cache=cache_cls.__name__):
+                # 512 -> 16 and 512 -> 1 shrink to <= 64; 512 -> 128 shrinks to 128; 512 -> 511 stays 512
+                for keep_len, max_expected_cap in ((16, 64), (1, 64), (128, 128), (511, 512)):
+                    cache = cache_cls()
+                    k = torch.randn((1, 4, 512, 16), dtype=torch.bfloat16)
+                    v = torch.randn((1, 4, 512, 16), dtype=torch.bfloat16)
+                    cache.update(k, v, 0)
+                    self.assertGreaterEqual(cache._buffers[0][0].size(-2), 512)
+                    kept = list(range(keep_len))
+                    dropped = cache.keep_indices(0, kept)
+                    self.assertEqual(dropped, 512 - keep_len)
+                    self.assertEqual(cache.get_seq_length(0), keep_len)
+                    cap = cache._buffers[0][0].size(-2)
+                    if keep_len == 511:
+                        self.assertEqual(cap, 512)
+                    else:
+                        self.assertLessEqual(cap, max_expected_cap)
+                    cache.close()
+
+                # 32 -> 0 releases layers and buffers
+                c_empty = cache_cls()
+                c_empty.update(torch.randn((1, 2, 32, 8)), torch.randn((1, 2, 32, 8)), 0)
+                self.assertEqual(c_empty.keep_indices(0, []), 32)
+                self.assertNotIn(0, c_empty._layers)
+                self.assertNotIn(0, c_empty._buffers)
+                c_empty.close()
+
+                # 256 -> 132 shrinks to 192 and handles 32-step decode growth without reallocating
+                c_grow = cache_cls()
+                kg = torch.randn((1, 2, 256, 8), dtype=torch.bfloat16)
+                vg = torch.randn((1, 2, 256, 8), dtype=torch.bfloat16)
+                c_grow.update(kg, vg, 0)
+                self.assertEqual(c_grow.keep_indices(0, [*range(4), *range(128, 256)]), 124)
+                self.assertEqual(c_grow._buffers[0][0].size(-2), 192)
+                buf_ptr = c_grow._buffers[0][0].untyped_storage().data_ptr()
+                for step in range(32):
+                    dk = torch.randn((1, 2, 1, 8), dtype=torch.bfloat16)
+                    dv = torch.randn((1, 2, 1, 8), dtype=torch.bfloat16)
+                    c_grow.update(dk, dv, 0)
+                    self.assertEqual(c_grow.get_seq_length(0), 132 + step + 1)
+                self.assertEqual(c_grow._buffers[0][0].untyped_storage().data_ptr(), buf_ptr)
+                c_grow.close()
+
+    def test_keep_sink_window_overlap_cow_and_paged_int8_no_double_quant(self):
+        torch.manual_seed(55)
+        k = torch.randn((1, 2, 256, 16), dtype=torch.bfloat16)
+        v = torch.randn((1, 2, 256, 16), dtype=torch.bfloat16)
+        expected_k = torch.cat((k[..., :4, :], k[..., 128:, :]), dim=-2)
+
+        # Contiguous & Quantized overlap case (256 -> 132, [4:132] overlaps [128:256]) + CoW fork
+        for cache_cls in (ContiguousKVCache, QuantizedKVCache):
+            c = cache_cls()
+            c.update(k.clone(), v.clone(), 0)
+            forked = c.fork(256)
+            dropped = forked.keep_sink_window(0, 4, 128)
+            self.assertEqual(dropped, 124)
+            self.assertEqual(forked.get_seq_length(0), 132)
+            self.assertEqual(c.get_seq_length(0), 256)
+            self.assertEqual(forked._buffers[0][0].size(-2), 192)
+            if cache_cls is ContiguousKVCache:
+                self.assertTrue(torch.equal(forked.get_keys(0), expected_k))
+            else:
+                self.assertTrue(torch.allclose(forked.get_keys(0, dtype=torch.float32), expected_k.float(), atol=0.1))
+            # Unshared in-place overlap case
+            c_unshared = cache_cls()
+            c_unshared.update(k.clone(), v.clone(), 0)
+            c_unshared.keep_sink_window(0, 4, 128)
+            if cache_cls is ContiguousKVCache:
+                self.assertTrue(torch.equal(c_unshared.get_keys(0), expected_k))
+            else:
+                self.assertTrue(torch.equal(c_unshared.get_keys(0, dtype=torch.float32), forked.get_keys(0, dtype=torch.float32)))
+            c_unshared.close()
+            forked.close()
+            c.close()
+
+        # PagedKVCache(int8=True) keep_indices & keep_sink_window preserve exact raw quantized tensors
+        pool = PagePool(page_size=16, capacity=64, int8=True)
+        p_full = PagedKVCache(pool)
+        p_full.update(k.clone(), v.clone(), 0)
+        orig_k_data, orig_k_scale = p_full._gather_raw_parts(0, keys_only=True)
+        expected_raw_kd = torch.cat((orig_k_data[..., :4, :], orig_k_data[..., 128:, :]), dim=-2)
+        expected_raw_ks = torch.cat((orig_k_scale[..., :4, :], orig_k_scale[..., 128:, :]), dim=-2)
+
+        p_fork_idx = p_full.fork(256)
+        p_fork_sw = p_full.fork(256)
+        self.assertEqual(p_fork_idx.keep_indices(0, [*range(4), *range(128, 256)]), 124)
+        self.assertEqual(p_fork_sw.keep_sink_window(0, 4, 128), 124)
+        self.assertEqual(p_full.get_seq_length(0), 256)
+        for compressed in (p_fork_idx, p_fork_sw):
+            kd, ks = compressed._gather_raw_parts(0, keys_only=True)
+            self.assertTrue(torch.equal(kd, expected_raw_kd))
+            self.assertTrue(torch.equal(ks, expected_raw_ks))
+            self.assertTrue(torch.equal(
+                compressed.get_keys(0),
+                dequantize(expected_raw_kd, expected_raw_ks, torch.bfloat16),
+            ))
+        p_fork_idx.close()
+        p_fork_sw.close()
+        p_full.close()
+        self.assertEqual(pool.live[0], 0)
+
+    def test_fork_shorter_than_stored_preserves_eviction_positions_and_zero_eviction_invariant(self):
+        torch.manual_seed(71)
+        pools = []
+
+        def make_paged(int8: bool):
+            pool = PagePool(page_size=3, capacity=32, int8=int8)
+            pools.append(pool)
+            return PagedKVCache(pool)
+
+        factories = (
+            ("ContiguousKVCache", ContiguousKVCache),
+            ("QuantizedKVCache", QuantizedKVCache),
+            ("PagedKVCache(fp)", lambda: make_paged(False)),
+            ("PagedKVCache(int8)", lambda: make_paged(True)),
+        )
+        for name, make_cache in factories:
+            with self.subTest(cache=name):
+                # Zero-eviction invariant across fork(length < stored) and fork(0)
+                c_clean = make_cache()
+                c_clean.update(torch.randn((1, 2, 8, 8)), torch.randn((1, 2, 8, 8)), 0)
+                f_clean = c_clean.fork(5)
+                self.assertEqual(f_clean._positions, {})
+                self.assertEqual(f_clean._evicted, {})
+                self.assertIsNone(f_clean.get_prefix_positions(0))
+                self.assertEqual(f_clean.get_logical_length(0), 5)
+                f_zero = c_clean.fork(0)
+                self.assertEqual(f_zero._positions, {})
+                self.assertEqual(f_zero._evicted, {})
+                self.assertIsNone(f_zero.get_prefix_positions(0))
+                f_clean.close()
+                f_zero.close()
+                c_clean.close()
+
+                # Post-eviction multi-step sequence: [0..9] -> sink(2,4)=[0,1,6,7,8,9] -> +2=[..,10,11]
+                # -> keep_indices([0,2,4,6,7])=[0,6,8,10,11] -> +2=[0,6,8,10,11,12,13] (stored=7, logical=14)
+                cache = make_cache()
+                cache.update(torch.randn((1, 2, 10, 8)), torch.randn((1, 2, 10, 8)), 0)
+                cache.keep_sink_window(0, 2, 4)
+                cache.update(torch.randn((1, 2, 2, 8)), torch.randn((1, 2, 2, 8)), 0)
+                cache.keep_indices(0, [0, 2, 4, 6, 7])
+                cache.update(torch.randn((1, 2, 2, 8)), torch.randn((1, 2, 2, 8)), 0)
+                self.assertEqual(cache.get_prefix_positions(0), [0, 6, 8, 10, 11, 12, 13])
+                self.assertEqual(cache.get_logical_length(0), 14)
+
+                # fork(7 == stored)
+                f_full = cache.fork(7)
+                self.assertEqual(f_full.get_prefix_positions(0), [0, 6, 8, 10, 11, 12, 13])
+                self.assertEqual(f_full.get_logical_length(0), 14)
+
+                # fork(5 < stored) preserves sliced positions & evicted=7 (logical=12)
+                f_five = cache.fork(5)
+                self.assertEqual(f_five.get_prefix_positions(0), [0, 6, 8, 10, 11])
+                self.assertEqual(f_five.get_logical_length(0), 12)
+                f_five.update(torch.randn((1, 2, 1, 8)), torch.randn((1, 2, 1, 8)), 0)
+                self.assertEqual(f_five.get_prefix_positions(0), [0, 6, 8, 10, 11, 12])
+                self.assertEqual(f_five.get_logical_length(0), 13)
+
+                # fork(2 < stored) across eviction gap: [0, 6] -> logical=7, evicted=5
+                f_two = cache.fork(2)
+                self.assertEqual(f_two.get_prefix_positions(0), [0, 6])
+                self.assertEqual(f_two.get_logical_length(0), 7)
+                f_two.update(torch.randn((1, 2, 1, 8)), torch.randn((1, 2, 1, 8)), 0)
+                self.assertEqual(f_two.get_prefix_positions(0), [0, 6, 7])
+                self.assertEqual(f_two.get_logical_length(0), 8)
+
+                # fork(0) clears metadata
+                f_empty = cache.fork(0)
+                self.assertEqual(f_empty._positions, {})
+                self.assertEqual(f_empty._evicted, {})
+                self.assertIsNone(f_empty.get_prefix_positions(0))
+                self.assertEqual(f_empty.get_logical_length(0), 0)
+
+                f_full.close()
+                f_five.close()
+                f_two.close()
+                f_empty.close()
+                cache.close()
+
+        for pool in pools:
+            self.assertEqual(pool.live.get(0, 0), 0)
 
 
 if __name__ == "__main__":

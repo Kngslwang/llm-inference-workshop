@@ -2,6 +2,7 @@
 
 from typing import Optional
 
+import torch
 from torch import Tensor
 from torch.nn.functional import scaled_dot_product_attention
 
@@ -28,8 +29,19 @@ def sdpa_attention(
         )
 
     past_length = 0
+    logical_past_length = 0
+    prefix_positions = None
     if cache is not None:
         past_length = cache.get_seq_length(layer_idx)
+        logical_past_length = (
+            cache.get_logical_length(layer_idx)
+            if hasattr(cache, "get_logical_length")
+            else past_length
+        )
+        if sliding_window is not None and past_length > 0 and hasattr(cache, "get_prefix_positions"):
+            pos_list = cache.get_prefix_positions(layer_idx)
+            if pos_list is not None:
+                prefix_positions = torch.tensor(pos_list, device=query.device, dtype=torch.long)
 
     key_length = past_length + key.size(-2)
     if attention_mask is not None and attention_mask.shape != (query.size(0), key_length):
@@ -59,7 +71,8 @@ def sdpa_attention(
             except (RuntimeError, NotImplementedError, TypeError):
                 pass
         allowed = build_attention_mask(
-            past_length=past_length, key_length=key_length, device=query.device, cache_position=cache_position,
+            past_length=past_length, key_length=key_length, device=query.device,
+            cache_position=cache_position, logical_past_length=logical_past_length,
         )
         return scaled_dot_product_attention(
             query, key, value, attn_mask=allowed, is_causal=False, scale=scale, enable_gqa=enable_gqa,
@@ -73,6 +86,8 @@ def sdpa_attention(
         attention_mask=attention_mask,
         sliding_window=sliding_window,
         metadata=metadata,
+        logical_past_length=logical_past_length,
+        prefix_positions=prefix_positions,
     )
     if cache is not None:
         key, value = cache.update(key, value, layer_idx)

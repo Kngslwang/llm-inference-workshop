@@ -35,13 +35,13 @@ class DraftTree:
 
     def build_mask(self, device: torch.device) -> Tensor:
         size = len(self.tokens)
-        mask = torch.zeros((size, size), dtype=torch.bool, device=device)
+        mask = torch.zeros((size, size), dtype=torch.bool)
         for node_idx in range(size):
             cursor = node_idx
             while cursor != -1:
                 mask[node_idx, cursor] = True
                 cursor = self.parents[cursor]
-        return mask
+        return mask if device.type == "cpu" else mask.to(device)
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,20 @@ def _load_safetensors_dir(directory: Path, default_name: str) -> tuple[dict, dic
     return head_cfg, tensors
 
 
+@dataclass
+class _NgramState:
+    indexed_len: int
+    tokens: list[int]
+    tables: list[dict]
+
+
+@dataclass
+class _TreeNgramState:
+    indexed_len: int
+    tokens: list[int]
+    top_next: list[dict]
+
+
 class NgramProposer:
     """Propose candidate continuations by matching recent n-gram suffixes in request history."""
 
@@ -106,55 +120,100 @@ class NgramProposer:
         if ngram_size < 1:
             raise ValueError("ngram_size must be positive")
         self.ngram_size = ngram_size
+        self._states: dict[int, _NgramState] = {}
 
     def propose(self, request_id: int, history: list[int], max_draft: int) -> list[int]:
-        if max_draft <= 0 or len(history) < 2:
+        m = len(history)
+        if max_draft <= 0 or m < 2:
             return []
-        max_n = min(self.ngram_size, len(history) - 1)
+        state = self._states.get(request_id)
+        if state is None or m < state.indexed_len or history[:state.indexed_len] != state.tokens:
+            state = _NgramState(
+                indexed_len=0,
+                tokens=[],
+                tables=[{} for _ in range(self.ngram_size)],
+            )
+            self._states[request_id] = state
+        if m > state.indexed_len:
+            prev_len = state.indexed_len
+            state.tokens.extend(history[prev_len:m])
+            state.indexed_len = m
+            max_n = min(self.ngram_size, m - 1)
+            end_stop = m - 1
+            for n in range(1, max_n + 1):
+                table = state.tables[n - 1]
+                start_end = max(n - 1, prev_len - 1)
+                if n == 1:
+                    for end in range(start_end, end_stop):
+                        table[history[end]] = end
+                else:
+                    for end in range(start_end, end_stop):
+                        pos = end - n + 1
+                        table[tuple(history[pos:end + 1])] = pos
+
+        max_n = min(self.ngram_size, m - 1)
         for n in range(max_n, 0, -1):
-            needle = history[-n:]
-            for pos in range(len(history) - n - 1, -1, -1):
-                if history[pos:pos + n] == needle:
-                    start = pos + n
-                    return history[start:min(len(history), start + max_draft)]
+            key = history[-1] if n == 1 else tuple(history[-n:])
+            pos = state.tables[n - 1].get(key)
+            if pos is not None:
+                start = pos + n
+                return history[start:min(m, start + max_draft)]
         return []
 
     def clear_request(self, request_id: int) -> None:
-        pass
+        self._states.pop(request_id, None)
 
     def close(self) -> None:
-        pass
+        self._states.clear()
 
 
 class _CachedDraftMixin:
     """Manage read-only CoW-safe draft KV synchronization anchored to committed tokens."""
 
-    def __init__(self, draft_model, device: torch.device):
+    def __init__(self, draft_model, device: torch.device, *, attention_kernel=standard_attention):
         self.draft_model = draft_model
         self.device = device
+        self.attention_kernel = attention_kernel
         self._caches: dict[int, ContiguousKVCache] = {}
-        self._synced: dict[int, int] = {}
+        self._cached_tokens: dict[int, list[int]] = {}
 
-    def _sync_prefix(self, request_id: int, committed_prefix: list[int]) -> ContiguousKVCache:
+    def _sync_prefix(
+        self,
+        request_id: int,
+        committed_prefix: list[int],
+        prefix_len: Optional[int] = None,
+    ) -> ContiguousKVCache:
+        target_len = len(committed_prefix) if prefix_len is None else prefix_len
         cache = self._caches.get(request_id)
         if cache is None:
             cache = ContiguousKVCache()
             self._caches[request_id] = cache
-            self._synced[request_id] = 0
-        synced = self._synced[request_id]
-        if synced > len(committed_prefix):
-            cache.truncate(len(committed_prefix))
-            synced = len(committed_prefix)
-            self._synced[request_id] = synced
-        if synced < len(committed_prefix):
-            chunk = torch.tensor([committed_prefix[synced:]], dtype=torch.long, device=self.device)
-            self.draft_model(chunk, past_key_values=cache, use_cache=True, logits_to_keep=1)
-            self._synced[request_id] = len(committed_prefix)
+            cached: list[int] = []
+            self._cached_tokens[request_id] = cached
+        else:
+            cached = self._cached_tokens[request_id]
+        common = 0
+        limit = min(len(cached), target_len)
+        while common < limit and cached[common] == committed_prefix[common]:
+            common += 1
+        if common < len(cached):
+            cache.truncate(common)
+            del cached[common:]
+        if common < target_len:
+            chunk = torch.tensor([committed_prefix[common:target_len]], dtype=torch.long, device=self.device)
+            self.draft_model(
+                chunk,
+                past_key_values=cache,
+                use_cache=True,
+                logits_to_keep=1,
+                attention_kernel=self.attention_kernel,
+            )
+            cached.extend(committed_prefix[common:target_len])
         return cache
 
     def clear_request(self, request_id: int) -> None:
         cache = self._caches.pop(request_id, None)
-        self._synced.pop(request_id, None)
+        self._cached_tokens.pop(request_id, None)
         if cache is not None:
             cache.close()
 
@@ -170,19 +229,34 @@ class DraftModelProposer(_CachedDraftMixin):
     def propose(self, request_id: int, history: list[int], max_draft: int) -> list[int]:
         if max_draft <= 0 or not history:
             return []
-        prefix_cache = self._sync_prefix(request_id, history[:-1])
-        work_cache = prefix_cache.fork(prefix_cache.get_seq_length())
-        drafts = []
+        prefix_len = len(history) - 1
+        cache = self._sync_prefix(request_id, history, prefix_len)
+        base_len = cache.get_seq_length()
+        cached = self._cached_tokens[request_id]
         try:
             current = torch.tensor([[history[-1]]], dtype=torch.long, device=self.device)
+            draft_tensors: list[Tensor] = []
             for _ in range(max_draft):
-                out = self.draft_model(current, past_key_values=work_cache, use_cache=True, logits_to_keep=1)
-                tok = int(out.logits[0, 0].argmax(-1).item())
-                drafts.append(tok)
-                current = torch.tensor([[tok]], dtype=torch.long, device=self.device)
-        finally:
-            work_cache.close()
-        return drafts
+                out = self.draft_model(
+                    current,
+                    past_key_values=cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                    attention_kernel=self.attention_kernel,
+                )
+                next_tok = out.logits[:, 0].argmax(dim=-1, keepdim=True)
+                draft_tensors.append(next_tok)
+                current = next_tok
+            drafts = torch.cat(draft_tensors, dim=1)[0].tolist()
+            cached.append(history[-1])
+            if len(drafts) > 1:
+                cached.extend(drafts[:-1])
+            return drafts
+        except Exception:
+            if cache.get_seq_length() > base_len:
+                cache.truncate(base_len)
+            del cached[base_len:]
+            raise
 
 
 class TreeDraftProposer:
@@ -196,13 +270,80 @@ class TreeDraftProposer:
         draft_model=None,
         device: Optional[torch.device] = None,
         max_nodes: int = 32,
+        attention_kernel=standard_attention,
     ):
         if tree_width < 1 or ngram_size < 1 or max_nodes < 2:
             raise ValueError("tree_width, ngram_size, and max_nodes (>= 2) must be positive")
         self.tree_width = tree_width
         self.ngram_size = ngram_size
         self.max_nodes = max_nodes
-        self._draft_sync = _CachedDraftMixin(draft_model, device) if draft_model is not None else None
+        self.attention_kernel = attention_kernel
+        self._draft_sync = (
+            _CachedDraftMixin(draft_model, device, attention_kernel=attention_kernel)
+            if draft_model is not None
+            else None
+        )
+        self._ngram_states: dict[int, _TreeNgramState] = {}
+        self._scratch_kv: dict[int, tuple[Tensor, Tensor]] = {}
+
+    def _update_ngram_state(self, request_id: int, history: list[int]) -> _TreeNgramState:
+        m = len(history)
+        state = self._ngram_states.get(request_id)
+        if state is None or m < state.indexed_len or history[:state.indexed_len] != state.tokens:
+            state = _TreeNgramState(
+                indexed_len=0,
+                tokens=[],
+                top_next=[{} for _ in range(self.ngram_size)],
+            )
+            self._ngram_states[request_id] = state
+        if m > state.indexed_len:
+            prev_len = state.indexed_len
+            state.tokens.extend(history[prev_len:m])
+            state.indexed_len = m
+            max_n = min(self.ngram_size, m - 1)
+            end_stop = m - 1
+            width = self.tree_width
+            for n in range(1, max_n + 1):
+                table = state.top_next[n - 1]
+                start_end = max(n - 1, prev_len - 1)
+                for end in range(start_end, end_stop):
+                    nxt = history[end + 1]
+                    key = history[end] if n == 1 else tuple(history[end - n + 1:end + 1])
+                    lst = table.get(key)
+                    if lst is None:
+                        table[key] = [nxt]
+                    elif lst[0] != nxt:
+                        if nxt in lst:
+                            lst.remove(nxt)
+                            lst.insert(0, nxt)
+                        else:
+                            lst.insert(0, nxt)
+                            if len(lst) > width:
+                                lst.pop()
+        return state
+
+    def _ngram_candidates_from_state(
+        self,
+        state: _TreeNgramState,
+        history: list[int],
+        context_tail: list[int],
+    ) -> list[int]:
+        if len(history) < 2:
+            return []
+        probe_len = len(history) + len(context_tail)
+        max_n = min(self.ngram_size, probe_len, len(history) - 1)
+        tail_len = len(context_tail)
+        for n in range(max_n, 0, -1):
+            if tail_len == 0:
+                key = history[-1] if n == 1 else tuple(history[-n:])
+            elif tail_len >= n:
+                key = context_tail[-1] if n == 1 else tuple(context_tail[-n:])
+            else:
+                key = tuple(history[-(n - tail_len):] + context_tail)
+            cands = state.top_next[n - 1].get(key)
+            if cands:
+                return list(cands)
+        return []
 
     def _ngram_candidates(self, history: list[int], context_tail: list[int]) -> list[int]:
         probe = history + context_tail
@@ -222,23 +363,180 @@ class TreeDraftProposer:
                 return candidates
         return candidates
 
+    def _propose_tree_batched(
+        self,
+        prefix_cache: ContiguousKVCache,
+        last_token: int,
+        max_draft: int,
+        node_cap: int,
+    ) -> DraftTree:
+        tokens = [last_token]
+        parents = [-1]
+        depths = [0]
+        draft_model = self._draft_sync.draft_model
+        device = self._draft_sync.device
+        prefix_len = prefix_cache.get_seq_length()
+        use_standard = self.attention_kernel is standard_attention
+        scratch_kv = self._scratch_kv
+
+        anc_mat = torch.zeros((node_cap, node_cap), dtype=torch.bool)
+        anc_mat[0, 0] = True
+        frontier = [(0, last_token)]
+        tree_len = 0
+        k_per_node: Optional[int] = None
+
+        for depth in range(1, max_draft + 1):
+            if k_per_node is not None:
+                remaining = node_cap - len(tokens)
+                max_parents = (remaining + k_per_node - 1) // k_per_node
+                if max_parents < len(frontier):
+                    frontier = frontier[:max_parents]
+
+            b_d = len(frontier)
+            query_pos = prefix_len + depth - 1
+            total_k = prefix_len + tree_len + b_d
+
+            base_mask = torch.zeros((b_d, total_k), dtype=torch.bool)
+            if prefix_len > 0:
+                base_mask[:, :prefix_len] = True
+            if tree_len > 0:
+                base_mask[:, prefix_len:prefix_len + tree_len] = anc_mat[tree_len:tree_len + b_d, :tree_len]
+            base_mask[:, prefix_len + tree_len:] = torch.eye(b_d, dtype=torch.bool)
+            step_mask = base_mask if device.type == "cpu" else base_mask.to(device)
+
+            key_positions_cache: dict[int, Tensor] = {}
+
+            def attend_frontier(
+                query: Tensor,
+                key: Tensor,
+                value: Tensor,
+                *,
+                layer_idx: int,
+                cache: object,
+                cache_position: Tensor,
+                attention_mask: Optional[Tensor],
+                scale: float,
+                metadata: object,
+                sliding_window: Optional[int] = None,
+                softcap: Optional[float] = None,
+            ) -> Tensor:
+                buf = scratch_kv.get(layer_idx)
+                if (
+                    buf is None
+                    or buf[0].shape[:-2] != key.shape[:-2]
+                    or buf[0].size(-2) < node_cap
+                    or buf[0].size(-1) != key.size(-1)
+                    or buf[0].dtype != key.dtype
+                    or buf[0].device != key.device
+                ):
+                    buf_shape = (*key.shape[:-2], node_cap, key.size(-1))
+                    tk = torch.empty(buf_shape, dtype=key.dtype, device=key.device)
+                    tv = torch.empty(buf_shape, dtype=value.dtype, device=value.device)
+                    scratch_kv[layer_idx] = (tk, tv)
+                else:
+                    tk, tv = buf
+
+                tk[:, :, tree_len:tree_len + b_d, :].copy_(key)
+                tv[:, :, tree_len:tree_len + b_d, :].copy_(value)
+                cur_tk = tk[:, :, :tree_len + b_d, :]
+                cur_tv = tv[:, :, :tree_len + b_d, :]
+                if prefix_len > 0:
+                    pk, pv = prefix_cache._layers[layer_idx]
+                    k_all = torch.cat((pk, cur_tk), dim=-2)
+                    v_all = torch.cat((pv, cur_tv), dim=-2)
+                else:
+                    k_all, v_all = cur_tk, cur_tv
+
+                eff_mask = step_mask
+                if sliding_window is not None and query_pos >= sliding_window:
+                    win_mask = key_positions_cache.get(sliding_window)
+                    if win_mask is None:
+                        pos_list = list(range(prefix_len))
+                        pos_list.extend(prefix_len + d for d in depths[:tree_len])
+                        pos_list.extend([query_pos] * b_d)
+                        key_pos = torch.tensor(pos_list, dtype=torch.long, device=device)
+                        win_mask = (key_pos >= (query_pos - sliding_window + 1)).unsqueeze(0)
+                        key_positions_cache[sliding_window] = win_mask
+                    eff_mask = step_mask & win_mask
+
+                if use_standard or softcap is not None:
+                    groups = query.size(1) // k_all.size(1)
+                    k_rep = k_all.repeat_interleave(groups, dim=1)
+                    v_rep = v_all.repeat_interleave(groups, dim=1)
+                    scores = (query @ k_rep.transpose(-1, -2)) * scale
+                    if softcap is not None:
+                        scores = torch.tanh(scores.float() / softcap).to(scores.dtype) * softcap
+                    scores = scores.masked_fill(~eff_mask, float("-inf"))
+                    weights = scores.softmax(dim=-1, dtype=torch.float32).to(query.dtype)
+                    return weights.masked_fill(~eff_mask, 0) @ v_rep
+
+                return F.scaled_dot_product_attention(
+                    query,
+                    k_all,
+                    v_all,
+                    attn_mask=eff_mask,
+                    is_causal=False,
+                    scale=scale,
+                    enable_gqa=(query.size(1) != k_all.size(1)),
+                )
+
+            input_ids = torch.tensor([[tok for _, tok in frontier]], dtype=torch.long, device=device)
+            cache_position = torch.full((b_d,), query_pos, dtype=torch.long, device=device)
+            position_ids = cache_position.unsqueeze(0)
+            decoder_out = draft_model.model(
+                input_ids,
+                position_ids=position_ids,
+                cache_position=cache_position,
+                past_key_values=None,
+                use_cache=False,
+                attention_kernel=attend_frontier,
+            )
+            logits = draft_model.compute_logits(decoder_out.last_hidden_state)
+            k_max = min(self.tree_width, logits.size(-1))
+            if k_max <= 0:
+                break
+            k_per_node = k_max
+            top_ids = logits[0].topk(k_max, dim=-1).indices.tolist()
+
+            next_frontier = []
+            for (parent_idx, _), row_cands in zip(frontier, top_ids):
+                for cand in row_cands:
+                    if len(tokens) >= node_cap:
+                        break
+                    idx = len(tokens)
+                    tokens.append(cand)
+                    parents.append(parent_idx)
+                    depths.append(depth)
+                    if depth < max_draft and len(tokens) < node_cap:
+                        anc_mat[idx, :idx] = anc_mat[parent_idx, :idx]
+                        anc_mat[idx, idx] = True
+                        next_frontier.append((idx, cand))
+                if len(tokens) >= node_cap:
+                    break
+            tree_len += b_d
+            frontier = next_frontier
+            if not frontier or len(tokens) >= node_cap:
+                break
+        return DraftTree(tokens, parents, depths)
+
     @torch.inference_mode()
     def propose_tree(self, request_id: int, history: list[int], max_draft: int, *, max_nodes: Optional[int] = None) -> DraftTree:
         if not history:
             raise ValueError("history cannot be empty when proposing a draft tree")
         node_cap = min(self.max_nodes, max_nodes if max_nodes is not None else self.max_nodes)
-        tokens = [history[-1]]
-        parents = [-1]
-        depths = [0]
         if max_draft <= 0 or node_cap <= 1:
-            return DraftTree(tokens, parents, depths)
+            return DraftTree([history[-1]], [-1], [0])
 
         if self._draft_sync is None:
+            tokens = [history[-1]]
+            parents = [-1]
+            depths = [0]
+            state = self._update_ngram_state(request_id, history)
             frontier = [(0, [])]
             for depth in range(1, max_draft + 1):
                 next_frontier = []
                 for parent_idx, tail in frontier:
-                    for cand in self._ngram_candidates(history, tail):
+                    for cand in self._ngram_candidates_from_state(state, history, tail):
                         if len(tokens) >= node_cap:
                             return DraftTree(tokens, parents, depths)
                         idx = len(tokens)
@@ -251,7 +549,18 @@ class TreeDraftProposer:
                 frontier = next_frontier
             return DraftTree(tokens, parents, depths)
 
-        prefix_cache = self._draft_sync._sync_prefix(request_id, history[:-1])
+        prefix_cache = self._draft_sync._sync_prefix(request_id, history, len(history) - 1)
+        draft_model = self._draft_sync.draft_model
+        if (
+            hasattr(draft_model, "forward_packed")
+            and hasattr(draft_model, "model")
+            and hasattr(draft_model, "compute_logits")
+        ):
+            return self._propose_tree_batched(prefix_cache, history[-1], max_draft, node_cap)
+
+        tokens = [history[-1]]
+        parents = [-1]
+        depths = [0]
         root_cache = prefix_cache.fork(prefix_cache.get_seq_length())
         frontier = [(0, history[-1], root_cache)]
         created_caches = [root_cache]
@@ -259,11 +568,12 @@ class TreeDraftProposer:
             for depth in range(1, max_draft + 1):
                 next_frontier = []
                 for parent_idx, tok, parent_cache in frontier:
-                    out = self._draft_sync.draft_model(
+                    out = draft_model(
                         torch.tensor([[tok]], dtype=torch.long, device=self._draft_sync.device),
                         past_key_values=parent_cache,
                         use_cache=True,
                         logits_to_keep=1,
+                        attention_kernel=self.attention_kernel,
                     )
                     k = min(self.tree_width, out.logits.size(-1), node_cap - len(tokens))
                     if k <= 0:
@@ -293,10 +603,13 @@ class TreeDraftProposer:
         return DraftTree(tokens, parents, depths)
 
     def clear_request(self, request_id: int) -> None:
+        self._ngram_states.pop(request_id, None)
         if self._draft_sync is not None:
             self._draft_sync.clear_request(request_id)
 
     def close(self) -> None:
+        self._ngram_states.clear()
+        self._scratch_kv.clear()
         if self._draft_sync is not None:
             self._draft_sync.close()
 
@@ -362,12 +675,12 @@ class MedusaHeadAdapter(nn.Module):
         if last_hidden is None:
             raise ValueError("Medusa requires target last_hidden_state before proposing")
         count = min(max_draft, self.num_heads)
-        drafts = []
-        for idx in range(count):
-            features = self.medusa_head[idx](last_hidden)
-            logits = self._target_ref[0].compute_logits(features) if self.share_lm_head else features
-            drafts.append(int(logits[0, 0].argmax(-1).item()))
-        return drafts
+        if self.share_lm_head:
+            features = torch.cat([self.medusa_head[idx](last_hidden) for idx in range(count)], dim=1)
+            logits = self._target_ref[0].compute_logits(features)
+            return logits[0].argmax(dim=-1).tolist()
+        token_ids = [self.medusa_head[idx](last_hidden)[0, 0].argmax(dim=-1) for idx in range(count)]
+        return torch.stack(token_ids).tolist()
 
     def clear_request(self, request_id: int) -> None:
         pass
@@ -437,29 +750,35 @@ class EagleHeadAdapter(nn.Module):
         self._target_ref = (target_model,)
         self._device = device
         self._caches: dict[int, ContiguousKVCache] = {}
+        is_gemma = getattr(target_cfg, "model_type", "") in ("gemma2", "gemma3_text")
+        self._gemma_emb_scale: Optional[float] = (target_cfg.hidden_size ** 0.5) if is_gemma else None
 
     def _head_attention_kernel(self, requested_kernel):
         return standard_attention if requested_kernel is standard_attention else sdpa_attention
 
-    def _step_head(self, token_id: int, prev_hidden: Tensor, pos_idx: int, cache: ContiguousKVCache, *,
-                   attention_kernel) -> tuple[Tensor, Tensor]:
+    def _step_head(
+        self,
+        token_ids: Tensor,
+        prev_hidden: Tensor,
+        pos_ids: Tensor,
+        cache: ContiguousKVCache,
+        *,
+        attention_kernel,
+        apply_norm: bool = True,
+    ) -> tuple[Tensor, Optional[Tensor]]:
         target_model = self._target_ref[0]
         emb_layer = target_model.get_input_embeddings()
-        tok = torch.tensor([[token_id]], dtype=torch.long, device=self._device)
-        emb = emb_layer(tok)
-        if getattr(target_model.config, "model_type", "") in ("gemma2", "gemma3_text"):
-            emb = emb * torch.tensor(
-                target_model.config.hidden_size ** 0.5, dtype=emb.dtype, device=self._device
-            )
+        emb = emb_layer(token_ids)
+        if self._gemma_emb_scale is not None:
+            emb = emb * self._gemma_emb_scale
         fused = self.fc(torch.cat((emb, prev_hidden.to(emb.dtype)), dim=-1))
-        pos_ids = torch.tensor([[pos_idx]], dtype=torch.long, device=self._device)
         pos_emb = self.rotary_emb(fused, pos_ids)
         head_kernel = self._head_attention_kernel(attention_kernel)
         out_hidden = self.layer(
             fused, pos_emb, attention_kernel=head_kernel, cache=cache,
-            cache_position=pos_ids.squeeze(0), attention_mask=None, metadata=None,
+            cache_position=pos_ids.reshape(-1), attention_mask=None, metadata=None,
         )
-        return out_hidden, self.norm(out_hidden)
+        return out_hidden, (self.norm(out_hidden) if apply_norm else None)
 
     @torch.inference_mode()
     def propose(self, request_id: int, last_token: int, last_hidden: Optional[Tensor],
@@ -469,21 +788,27 @@ class EagleHeadAdapter(nn.Module):
         if last_hidden is None:
             raise ValueError("EAGLE requires target last_hidden_state before proposing")
         cache = self._caches.setdefault(request_id, ContiguousKVCache())
-        work_cache = cache.fork(cache.get_seq_length())
-        drafts = []
-        cur_tok = last_token
+        base_len = cache.get_seq_length()
+        cur_tok_t = torch.tensor([[last_token]], dtype=torch.long, device=self._device)
         cur_hidden = last_hidden
+        pos_seq = torch.arange(base_logical, base_logical + max_draft, dtype=torch.long, device=self._device).unsqueeze(0)
+        draft_tensors: list[Tensor] = []
         try:
             for step in range(max_draft):
                 cur_hidden, normed = self._step_head(
-                    cur_tok, cur_hidden, base_logical + step, work_cache, attention_kernel=attention_kernel,
+                    cur_tok_t,
+                    cur_hidden,
+                    pos_seq[:, step:step + 1],
+                    cache,
+                    attention_kernel=attention_kernel,
+                    apply_norm=True,
                 )
                 logits = self._target_ref[0].compute_logits(normed)
-                cur_tok = int(logits[0, 0].argmax(-1).item())
-                drafts.append(cur_tok)
+                cur_tok_t = logits[:, 0].argmax(dim=-1, keepdim=True)
+                draft_tensors.append(cur_tok_t)
         finally:
-            work_cache.close()
-        return drafts
+            cache.truncate(base_len)
+        return torch.cat(draft_tensors, dim=1)[0].tolist()
 
     @torch.inference_mode()
     def commit_steps(
@@ -496,14 +821,16 @@ class EagleHeadAdapter(nn.Module):
             return
         # First committed step uses prior_hidden paired with committed_tokens[0]; subsequent accepted
         # draft tokens pair hidden_sequence[:, i - 1] with committed_tokens[i].
-        hiddens = [prior_hidden]
-        if hidden_sequence is not None and len(committed_tokens) > 1:
-            for idx in range(len(committed_tokens) - 1):
-                hiddens.append(hidden_sequence[:, idx:idx + 1, :])
-        for offset, (tok, h) in enumerate(zip(committed_tokens, hiddens)):
-            self._step_head(
-                tok, h, base_logical + offset, cache, attention_kernel=attention_kernel,
-            )
+        m = len(committed_tokens)
+        if m == 1 or hidden_sequence is None:
+            hs_cat = prior_hidden
+        else:
+            hs_cat = torch.cat((prior_hidden, hidden_sequence[:, :m - 1, :]), dim=1)
+        toks_t = torch.tensor([committed_tokens], dtype=torch.long, device=self._device)
+        pos_ids = torch.arange(base_logical, base_logical + m, dtype=torch.long, device=self._device).unsqueeze(0)
+        self._step_head(
+            toks_t, hs_cat, pos_ids, cache, attention_kernel=attention_kernel, apply_norm=False,
+        )
 
     def clear_request(self, request_id: int) -> None:
         cache = self._caches.pop(request_id, None)

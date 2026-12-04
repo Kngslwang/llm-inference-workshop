@@ -67,6 +67,20 @@ def preferred_torch_dtype(device: torch.device, config=None):
 
 
 def load_model(checkpoint, config, device, engine):
+    quant_mode = engine.compression.weight_quantization
+    if quant_mode is not None:
+        if quant_mode not in ("int8", "int4", "fp8"):
+            raise ValueError(f"unsupported weight quantization mode: {quant_mode}")
+        parallel_vals = {"tensor_parallel", "vocab_parallel", "row_parallel"}
+        sharded = any(
+            getattr(engine, field_name) in parallel_vals
+            for field_name in ("embedding", "qkv_projection", "output_projection", "mlp", "lm_head")
+        )
+        if sharded or engine.parallelism in ("tensor", "expert") or engine.mlp != "separate":
+            raise ValueError("quantized weights require unsharded layers and a separate gate/up MLP")
+        if config.model_type in ("inkling2_loop", "inkling2_loop_text"):
+            raise ValueError("Inkling-2-Loop does not support runtime weight quantization")
+
     spec = get_model_spec(config.model_type)
     if engine.parallelism == "expert" and not spec.supports_expert_parallel:
         raise ValueError("expert parallelism requires a MoE checkpoint, such as Qwen3 MoE")
@@ -74,8 +88,19 @@ def load_model(checkpoint, config, device, engine):
         raise ValueError(f"{spec.family} requires the separate MLP selection")
     if engine.residual_norm == "fused" and not spec.supports_fused_residual_norm:
         raise ValueError(f"{spec.family} requires separate residual normalization")
-    if engine.attention == "flash-graph" and not spec.supports_flash_graph:
-        raise ValueError(f"{spec.family} does not support flash-graph")
+    if engine.attention == "flash-graph":
+        has_sliding_window = (
+            (getattr(config, "use_sliding_window", False) and getattr(config, "sliding_window", None) is not None)
+            or (config.model_type == "mistral" and getattr(config, "sliding_window", None) is not None)
+        )
+        if not spec.supports_flash_graph:
+            raise ValueError(f"{spec.family} does not support flash-graph")
+        if (
+            has_sliding_window
+            or getattr(config, "attn_logit_softcapping", None) is not None
+            or getattr(config, "final_logit_softcapping", None) is not None
+        ):
+            raise ValueError(f"{spec.family} requires a full-attention dense decoder checkpoint for flash-graph")
 
     model_class = resolve_model_class(config.model_type)
     qkv_projection = engine.qkv_projection

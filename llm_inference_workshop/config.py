@@ -89,6 +89,11 @@ class EngineConfig:
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of: {', '.join(choices)}")
         PrefillCompressionStrategy(self.compression.prefill_compression or "none")
+        if (
+            self.compression.weight_quantization not in (None, "int8", "int4", "fp8")
+            or self.compression.kv_cache_quantization not in (None, "int8")
+        ):
+            raise ValueError("compression supports none, int8, int4, and fp8 weights, and none or int8 KV")
         decoding = DecodingStrategy(self.decoding)
         if decoding is DecodingStrategy.DFLASH:
             raise ValueError("decoding=dflash is not supported")

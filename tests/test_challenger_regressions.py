@@ -21,6 +21,7 @@ from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
 from llm_inference_workshop.engine.attention.standard import standard_attention
 from llm_inference_workshop.engine.compression.kv import QuantizedKVCache, dequantize, quantize
 from llm_inference_workshop.engine.kv_cache.contiguous import ContiguousKVCache
+from llm_inference_workshop.engine.kv_cache.paged import PagePool, PagedKVCache
 from llm_inference_workshop.engine.parallelism.context import ContextKVCache
 from llm_inference_workshop.engine.prefix import PrefixStrategy
 from llm_inference_workshop.engine.runner import InferenceEngine
@@ -535,6 +536,144 @@ class BackportedOptimizationsRegressionTest(unittest.TestCase):
                     return [outs[r1], outs[r2]]
 
                 self.assertEqual(drive_mixed_finish(mr, True), drive_mixed_finish(cr, False))
+
+    def test_paged_kv_cache_fork_preserves_dtype_and_compact_suffix_partial_pages(self):
+        torch.manual_seed(77)
+        for int8 in (True, False):
+            pool = PagePool(page_size=4, capacity=32, int8=int8)
+            parent = PagedKVCache(pool)
+            pk = torch.randn(1, 2, 10, 8, dtype=torch.bfloat16)
+            pv = torch.randn(1, 2, 10, 8, dtype=torch.bfloat16)
+            sk = torch.randn(1, 2, 7, 8, dtype=torch.bfloat16)
+            sv = torch.randn(1, 2, 7, 8, dtype=torch.bfloat16)
+            parent.append(pk, pv, 0)
+            parent.append(pk + 1.0, pv - 1.0, 1)
+
+            forked = parent.fork(10)
+            self.assertEqual(forked._dtype, torch.bfloat16)
+            k0 = forked.get_keys(0)
+            self.assertEqual(k0.dtype, torch.bfloat16)
+
+            # No-op truncate preserves _dtype and does not churn page refs
+            live_before = dict(pool.live)
+            forked.truncate(10)
+            self.assertEqual(forked._dtype, torch.bfloat16)
+            self.assertEqual(dict(pool.live), live_before)
+
+            # Multi-page suffix compaction: base_len=10 (page 2 offset 2), suffix len=7 (pages 2..4)
+            forked.append(sk, sv, 0)
+            forked.append(sk + 2.0, sv - 2.0, 1)
+            keep_offsets = [0, 2, 5, 6]
+            forked.compact_suffix(10, keep_offsets)
+            self.assertEqual(forked._dtype, torch.bfloat16)
+            self.assertEqual(forked.get_seq_length(0), 14)
+            self.assertEqual(forked.get_seq_length(1), 14)
+            self.assertEqual(parent.get_seq_length(0), 10)
+
+            out_k0 = forked.get_keys(0)
+            self.assertEqual(out_k0.dtype, torch.bfloat16)
+            if not int8:
+                expected = torch.cat([pk, sk[:, :, keep_offsets, :]], dim=-2)
+                self.assertTrue(torch.equal(out_k0, expected))
+            else:
+                ref = PagedKVCache(pool)
+                ref.append(pk, pv, 0)
+                ref.append(sk[:, :, keep_offsets, :], sv[:, :, keep_offsets, :], 0)
+                self.assertTrue(torch.allclose(out_k0.float(), ref.get_keys(0).float(), atol=5e-2))
+                ref.close()
+
+            forked.close()
+            parent.close()
+            self.assertEqual(pool.live[0], 0)
+            self.assertEqual(pool.live[1], 0)
+
+    def test_compact_suffix_multi_layer_hoists_gather_idx(self):
+        torch.manual_seed(41)
+        for cache_cls in (ContiguousKVCache, QuantizedKVCache):
+            cache = cache_cls()
+            refs = {}
+            for layer_idx in range(4):
+                k = torch.randn((1, 2, 12, 8), dtype=torch.bfloat16)
+                v = torch.randn((1, 2, 12, 8), dtype=torch.bfloat16)
+                cache.update(k, v, layer_idx)
+                refs[layer_idx] = (k, v)
+            forked = cache.fork(12)
+            keep_offsets = [0, 2, 4]  # base_len=6 -> keep [6, 8, 10]
+            orig_tensor = torch.tensor
+            calls = []
+
+            def spy_tensor(*args, **kwargs):
+                calls.append((args, kwargs))
+                return orig_tensor(*args, **kwargs)
+
+            with patch("torch.tensor", side_effect=spy_tensor):
+                forked.compact_suffix(6, keep_offsets)
+
+            self.assertEqual(len(calls), 1, msg=f"{cache_cls.__name__} built gather_idx {len(calls)} times across 4 layers")
+            for layer_idx in range(4):
+                self.assertEqual(forked.get_seq_length(layer_idx), 9)
+                self.assertEqual(cache.get_seq_length(layer_idx), 12)
+                k_orig, _ = refs[layer_idx]
+                expected = torch.cat((k_orig[..., :6, :], k_orig[..., [6, 8, 10], :]), dim=-2)
+                if cache_cls is ContiguousKVCache:
+                    self.assertTrue(torch.equal(forked.get_keys(layer_idx), expected))
+                else:
+                    self.assertTrue(torch.allclose(forked.get_keys(layer_idx, dtype=torch.float32), expected.float(), atol=0.1))
+            forked.close()
+            cache.close()
+
+    def test_ragged_truncate_suffix_and_compact_suffix_tail_across_caches(self):
+        torch.manual_seed(67)
+        k0 = torch.randn((1, 2, 20, 8), dtype=torch.bfloat16)
+        v0 = torch.randn((1, 2, 20, 8), dtype=torch.bfloat16)
+        k1 = torch.randn((1, 2, 12, 8), dtype=torch.bfloat16)
+        v1 = torch.randn((1, 2, 12, 8), dtype=torch.bfloat16)
+        pool_f16 = PagePool(page_size=4, capacity=32, int8=False)
+        pool_i8 = PagePool(page_size=4, capacity=32, int8=True)
+        caches = [
+            ContiguousKVCache(),
+            QuantizedKVCache(),
+            PagedKVCache(pool_f16),
+            PagedKVCache(pool_i8),
+        ]
+        try:
+            for cache in caches:
+                cache.update(k0.clone(), v0.clone(), 0)
+                cache.update(k1.clone(), v1.clone(), 1)
+                with self.assertRaises(ValueError):
+                    cache.truncate_suffix(-1)
+                with self.assertRaises(ValueError):
+                    cache.truncate_suffix(13)  # exceeds layer 1 length 12
+                with self.assertRaises(ValueError):
+                    cache.compact_suffix_tail(5, [0, 5])  # 5 >= suffix_len
+
+                # Compact trailing 6 tokens keeping [0, 2, 5] -> layer 0: 14+3=17, layer 1: 6+3=9
+                cache.compact_suffix_tail(6, [0, 2, 5])
+                self.assertEqual(cache.get_seq_length(0), 17)
+                self.assertEqual(cache.get_seq_length(1), 9)
+                exp0 = torch.cat((k0[..., :14, :], k0[..., [14, 16, 19], :]), dim=-2)
+                exp1 = torch.cat((k1[..., :6, :], k1[..., [6, 8, 11], :]), dim=-2)
+                if isinstance(cache, ContiguousKVCache) and type(cache) is ContiguousKVCache:
+                    self.assertTrue(torch.equal(cache.get_keys(0), exp0))
+                    self.assertTrue(torch.equal(cache.get_keys(1), exp1))
+                elif isinstance(cache, PagedKVCache) and not cache.pool.int8:
+                    self.assertTrue(torch.equal(cache.get_keys(0), exp0))
+                    self.assertTrue(torch.equal(cache.get_keys(1), exp1))
+                else:
+                    self.assertTrue(torch.allclose(cache.get_keys(0, dtype=torch.float32), exp0.float(), atol=0.1))
+                    self.assertTrue(torch.allclose(cache.get_keys(1, dtype=torch.float32), exp1.float(), atol=0.1))
+
+                # Truncate suffix by 2 tokens -> layer 0: 15, layer 1: 7
+                cache.truncate_suffix(2)
+                self.assertEqual(cache.get_seq_length(0), 15)
+                self.assertEqual(cache.get_seq_length(1), 7)
+                cache.close()
+            for p in (pool_f16, pool_i8):
+                self.assertEqual(p.live.get(0, 0), 0)
+                self.assertEqual(p.live.get(1, 0), 0)
+        finally:
+            for c in caches:
+                c.close()
 
 
 if __name__ == "__main__":

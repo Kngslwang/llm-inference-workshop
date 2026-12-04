@@ -4,15 +4,16 @@ import math
 from typing import Optional
 
 import torch
+from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 _AWQ_REVERSE_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
 _AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
 
 _CPU_E4M3FN_LUT: Optional[torch.Tensor] = None
-_DEVICE_E4M3FN_LUTS: dict[tuple[str, int], torch.Tensor] = {}
+_DEVICE_E4M3FN_LUTS: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 _CPU_E2M1_BYTE_LUT: Optional[torch.Tensor] = None
-_DEVICE_E2M1_BYTE_LUTS: dict[tuple[str, int], torch.Tensor] = {}
+_DEVICE_E2M1_BYTE_LUTS: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 
 
 def validate_quantization_config(quant_config: Optional[dict]) -> Optional[str]:
@@ -32,6 +33,8 @@ def validate_quantization_config(quant_config: Optional[dict]) -> Optional[str]:
         return "fp8"
 
     if method == "compressed-tensors":
+        if quant_config.get("kv_cache_scheme") is not None:
+            raise ValueError("compressed-tensors kv_cache_scheme is not supported")
         groups = quant_config.get("config_groups")
         if not isinstance(groups, dict) or not groups:
             raise ValueError(f"unsupported compressed-tensors quantization_config: {quant_config!r}")
@@ -41,7 +44,7 @@ def validate_quantization_config(quant_config: Optional[dict]) -> Optional[str]:
             weights = group.get("weights")
             if not isinstance(weights, dict):
                 raise ValueError(f"unsupported compressed-tensors group without weights: {group!r}")
-            if weights.get("num_bits") != 8 or weights.get("type") != "float":
+            if weights.get("num_bits") != 8 or str(weights.get("type", "")).lower() != "float":
                 raise ValueError(
                     "compressed-tensors checkpoints currently support 8-bit float (FP8) weights only"
                 )
@@ -51,14 +54,20 @@ def validate_quantization_config(quant_config: Optional[dict]) -> Optional[str]:
         bits = quant_config.get("bits")
         group_size = quant_config.get("group_size")
         version = quant_config.get("version")
-        if bits != 4 or not isinstance(group_size, int) or group_size <= 0 or version not in (None, "gemm", "gemv"):
+        if (
+            bits != 4
+            or isinstance(group_size, bool)
+            or not isinstance(group_size, int)
+            or group_size <= 0
+            or version not in (None, "gemm")
+        ):
             raise ValueError(f"unsupported AWQ quantization_config: {quant_config!r}")
         return "awq"
 
     if method == "gptq":
         bits = quant_config.get("bits")
         group_size = quant_config.get("group_size")
-        if bits != 4 or not isinstance(group_size, int) or group_size <= 0:
+        if bits != 4 or isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
             raise ValueError(f"unsupported GPTQ quantization_config: {quant_config!r}")
         return "gptq"
 
@@ -78,53 +87,77 @@ def validate_quantization_config(quant_config: Optional[dict]) -> Optional[str]:
     raise ValueError(f"unsupported quantization_config: {quant_config!r}")
 
 
-def _e4m3fn_lut(device: torch.device) -> torch.Tensor:
+def _e4m3fn_lut(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     global _CPU_E4M3FN_LUT
-    if _CPU_E4M3FN_LUT is None:
+    if _get_current_dispatch_mode() is not None:
         raw = torch.arange(256, dtype=torch.uint8)
-        _CPU_E4M3FN_LUT = torch.nan_to_num(raw.view(torch.float8_e4m3fn).float(), nan=0.0)
-    if device.type == "cpu":
-        return _CPU_E4M3FN_LUT
-    key = (device.type, -1 if device.index is None else int(device.index))
+        cpu_lut = torch.nan_to_num(raw.view(torch.float8_e4m3fn).float(), nan=0.0)
+        if device.type == "cpu" and dtype == torch.float32:
+            return cpu_lut
+        return cpu_lut.to(device=device, dtype=dtype)
+    cpu_lut = _CPU_E4M3FN_LUT
+    if cpu_lut is None:
+        raw = torch.arange(256, dtype=torch.uint8)
+        cpu_lut = torch.nan_to_num(raw.view(torch.float8_e4m3fn).float(), nan=0.0)
+        if type(cpu_lut) is torch.Tensor:
+            _CPU_E4M3FN_LUT = cpu_lut
+    if device.type == "cpu" and dtype == torch.float32:
+        return cpu_lut
+    key = (device.type, -1 if device.index is None else int(device.index), dtype)
     cached = _DEVICE_E4M3FN_LUTS.get(key)
-    if cached is None or cached.device != device:
-        cached = _CPU_E4M3FN_LUT.to(device)
-        _DEVICE_E4M3FN_LUTS[key] = cached
+    if cached is None or cached.device != device or cached.dtype != dtype or type(cached) is not torch.Tensor:
+        cached = cpu_lut.to(device=device, dtype=dtype)
+        if type(cached) is torch.Tensor:
+            _DEVICE_E4M3FN_LUTS[key] = cached
     return cached
 
 
-def e4m3fn_to_float(tensor: torch.Tensor) -> torch.Tensor:
-    """Decode E4M3FN bytes or ``float8_e4m3fn`` values into float32 across CPU, CUDA, and MPS."""
+def e4m3fn_to_float(tensor: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Decode E4M3FN bytes or ``float8_e4m3fn`` values into ``dtype`` across CPU, CUDA, and MPS."""
     if tensor.dtype == torch.uint8:
         if tensor.device.type == "mps":
-            return _e4m3fn_lut(tensor.device)[tensor.to(torch.int32)]
-        return tensor.view(torch.float8_e4m3fn).float()
+            return _e4m3fn_lut(tensor.device, dtype)[tensor.long()]
+        return tensor.view(torch.float8_e4m3fn).to(dtype)
     fp8_dtype = getattr(torch, "float8_e4m3fn", None)
     if fp8_dtype is not None and tensor.dtype == fp8_dtype:
-        return tensor.float()
-    return tensor.float()
+        if tensor.device.type == "mps":
+            return _e4m3fn_lut(tensor.device, dtype)[tensor.view(torch.uint8).long()]
+        return tensor.to(dtype)
+    return tensor.to(dtype)
 
 
 def float_to_e4m3fn_u8(tensor: torch.Tensor) -> torch.Tensor:
     """Round float32/FP16/BF16 values into E4M3FN codes stored safely as ``torch.uint8``."""
     finfo = torch.finfo(torch.float8_e4m3fn)
-    clamped = tensor.detach().cpu().float().clamp(finfo.min, finfo.max)
+    src = tensor.detach() if tensor.device.type in ("cpu", "cuda") else tensor.detach().cpu()
+    clamped = src.float().clamp(finfo.min, finfo.max)
     return clamped.to(torch.float8_e4m3fn).view(torch.uint8)
 
 
-def _e2m1_byte_lut(device: torch.device) -> torch.Tensor:
+def _e2m1_byte_lut(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     global _CPU_E2M1_BYTE_LUT
-    if _CPU_E2M1_BYTE_LUT is None:
+    if _get_current_dispatch_mode() is not None:
         vals = torch.tensor(E2M1_VALUES, dtype=torch.float32)
         indices = torch.arange(256, dtype=torch.long)
-        _CPU_E2M1_BYTE_LUT = torch.stack((vals[indices & 0xF], vals[indices >> 4]), dim=-1)
-    if device.type == "cpu":
-        return _CPU_E2M1_BYTE_LUT
-    key = (device.type, -1 if device.index is None else int(device.index))
+        cpu_lut = torch.stack((vals[indices & 0xF], vals[indices >> 4]), dim=-1)
+        if device.type == "cpu" and dtype == torch.float32:
+            return cpu_lut
+        return cpu_lut.to(device=device, dtype=dtype)
+    cpu_lut = _CPU_E2M1_BYTE_LUT
+    if cpu_lut is None:
+        vals = torch.tensor(E2M1_VALUES, dtype=torch.float32)
+        indices = torch.arange(256, dtype=torch.long)
+        cpu_lut = torch.stack((vals[indices & 0xF], vals[indices >> 4]), dim=-1)
+        if type(cpu_lut) is torch.Tensor:
+            _CPU_E2M1_BYTE_LUT = cpu_lut
+    if device.type == "cpu" and dtype == torch.float32:
+        return cpu_lut
+    key = (device.type, -1 if device.index is None else int(device.index), dtype)
     cached = _DEVICE_E2M1_BYTE_LUTS.get(key)
-    if cached is None or cached.device != device:
-        cached = _CPU_E2M1_BYTE_LUT.to(device)
-        _DEVICE_E2M1_BYTE_LUTS[key] = cached
+    if cached is None or cached.device != device or cached.dtype != dtype or type(cached) is not torch.Tensor:
+        cached = cpu_lut.to(device=device, dtype=dtype)
+        if type(cached) is torch.Tensor:
+            _DEVICE_E2M1_BYTE_LUTS[key] = cached
     return cached
 
 
@@ -143,8 +176,9 @@ def dequantize_fp8_tensor(
     block_size: Optional[tuple[int, int]] = None,
 ) -> torch.Tensor:
     """Dequantize scalar, per-row, or 2-D blockwise FP8 weights to ``dtype``."""
-    w = e4m3fn_to_float(weight)
-    s = scale.float()
+    calc_dtype = torch.float32 if dtype == torch.float16 else dtype
+    w = e4m3fn_to_float(weight, dtype=calc_dtype)
+    s = scale.to(calc_dtype)
     if s.ndim == 0 or s.numel() == 1:
         return (w * s.reshape(())).to(dtype)
     if w.ndim != 2:
@@ -180,19 +214,41 @@ def dequantize_awq_w4(
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Dequantize AutoAWQ 4-bit GEMM tensors ``(in_f, out_f // 8)`` to ``(out_f, in_f)``."""
+    if qweight.ndim != 2 or qzeros.ndim != 2 or scales.ndim != 2:
+        raise ValueError("AWQ tensors must be 2-D")
+    if qzeros.shape != (scales.size(0), qweight.size(1)):
+        raise ValueError(
+            f"incompatible AWQ qzeros shape {tuple(qzeros.shape)} for qweight {tuple(qweight.shape)} and scales {tuple(scales.shape)}"
+        )
+    if scales.size(1) != qweight.size(1) * 8:
+        raise ValueError(
+            f"incompatible AWQ scales columns {scales.size(1)} for qweight {tuple(qweight.shape)}"
+        )
+    if scales.size(0) * group_size < qweight.size(0):
+        raise ValueError(
+            f"incompatible AWQ scales rows {scales.size(0)} for group_size={group_size} and in_features={qweight.size(0)}"
+        )
+
     shifts = torch.arange(0, 32, 4, device=qweight.device, dtype=torch.int32)
     reverse_order = torch.tensor(_AWQ_REVERSE_ORDER, device=qweight.device, dtype=torch.long)
 
     w_nibbles = (qweight.to(torch.int32).unsqueeze(-1) >> shifts) & 0xF
-    w_nibbles = w_nibbles[..., reverse_order].reshape(qweight.size(0), -1).float()
+    w_nibbles = w_nibbles[..., reverse_order].reshape(qweight.size(0), -1).to(dtype)
 
     z_nibbles = (qzeros.to(torch.int32).unsqueeze(-1) >> shifts) & 0xF
-    z_nibbles = z_nibbles[..., reverse_order].reshape(qzeros.size(0), -1).float()
+    z_nibbles = z_nibbles[..., reverse_order].reshape(qzeros.size(0), -1).to(dtype)
 
-    expanded_scales = scales.float().repeat_interleave(group_size, dim=0)[: qweight.size(0)]
-    expanded_zeros = z_nibbles.repeat_interleave(group_size, dim=0)[: qweight.size(0)]
-    weight_in_out = (w_nibbles - expanded_zeros) * expanded_scales
-    return weight_in_out.transpose(0, 1).contiguous().to(dtype)
+    in_f, out_f = w_nibbles.shape
+    scales_t = scales if scales.dtype == dtype else scales.to(dtype)
+    if in_f % group_size == 0 and scales_t.size(0) * group_size == in_f:
+        num_g = scales_t.size(0)
+        weight_in_out = (w_nibbles.view(num_g, group_size, out_f) - z_nibbles.unsqueeze(1)) * scales_t.unsqueeze(1)
+        weight_in_out = weight_in_out.reshape(in_f, out_f)
+    else:
+        expanded_scales = scales_t.repeat_interleave(group_size, dim=0)[:in_f]
+        expanded_zeros = z_nibbles.repeat_interleave(group_size, dim=0)[:in_f]
+        weight_in_out = (w_nibbles - expanded_zeros) * expanded_scales
+    return weight_in_out.transpose(0, 1).contiguous()
 
 
 def pack_awq_w4(weight: torch.Tensor, *, group_size: int = 128) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -303,16 +359,18 @@ def dequantize_modelopt_nvfp4(
     experts_per_chunk: int = 8,
 ) -> torch.Tensor:
     """Dequantize ModelOpt NVFP4 2-D or 3-D expert tensors to ``dtype``."""
-    byte_lut = _e2m1_byte_lut(weight.device)
+    calc_dtype = torch.float32 if dtype == torch.float16 else dtype
+    byte_lut = _e2m1_byte_lut(weight.device, dtype=calc_dtype)
     denom = 1.0 if outer_scale_denominator is None else outer_scale_denominator.float()
-    outer = weight_amax.float() / denom
+    outer = (weight_amax.float() / denom).to(calc_dtype)
 
+    idx_dtype = torch.int32 if weight.is_cuda else torch.long
     if weight.ndim == 2:
         rows, half_cols = weight.shape
         columns = half_cols * 2
-        block_scale = e4m3fn_to_float(weight_scale)
-        codes = weight.to(torch.uint8).long()
-        values = byte_lut[codes].view(*block_scale.shape, 16) * block_scale[..., None]
+        block_scale = e4m3fn_to_float(weight_scale, dtype=calc_dtype)
+        codes = weight.to(torch.uint8).reshape(-1).to(idx_dtype)
+        values = byte_lut.index_select(0, codes).view(*block_scale.shape, 16) * block_scale.unsqueeze(-1)
         while outer.ndim < values.ndim:
             outer = outer.unsqueeze(-1)
         return (values * outer).reshape(rows, columns).to(dtype)
@@ -323,9 +381,9 @@ def dequantize_modelopt_nvfp4(
         output = torch.empty((num_experts, rows, columns), dtype=dtype, device=weight.device)
         for start in range(0, num_experts, experts_per_chunk):
             experts = slice(start, start + experts_per_chunk)
-            block_scale = e4m3fn_to_float(weight_scale[experts])
-            codes = weight[experts].to(torch.uint8).long()
-            values = byte_lut[codes].view(*block_scale.shape, 16) * block_scale[..., None]
+            block_scale = e4m3fn_to_float(weight_scale[experts], dtype=calc_dtype)
+            codes = weight[experts].to(torch.uint8).reshape(-1).to(idx_dtype)
+            values = byte_lut.index_select(0, codes).view(*block_scale.shape, 16) * block_scale.unsqueeze(-1)
             factor = outer if outer.ndim == 0 else outer[experts]
             while factor.ndim < values.ndim:
                 factor = factor.unsqueeze(-1)
@@ -372,11 +430,12 @@ def dequantize_modelopt_mxfp8(
     experts_per_chunk: int = 8,
 ) -> torch.Tensor:
     """Dequantize ModelOpt MXFP8 2-D or 3-D expert tensors with E8M0 per-32 scales."""
+    calc_dtype = torch.float32 if dtype == torch.float16 else dtype
     if weight.ndim == 2:
         rows, cols = weight.shape
         block_scale = _e8m0_scale_to_float(weight_scale)
-        values = e4m3fn_to_float(weight).view(*block_scale.shape, 32)
-        values = values * torch.exp2(block_scale - 127.0)[..., None]
+        values = e4m3fn_to_float(weight, dtype=calc_dtype).view(*block_scale.shape, 32)
+        values = values * torch.exp2(block_scale - 127.0).to(calc_dtype)[..., None]
         return values.reshape(rows, cols).to(dtype)
 
     if weight.ndim == 3:
@@ -385,8 +444,8 @@ def dequantize_modelopt_mxfp8(
         for start in range(0, num_experts, experts_per_chunk):
             experts = slice(start, start + experts_per_chunk)
             block_scale = _e8m0_scale_to_float(weight_scale[experts])
-            values = e4m3fn_to_float(weight[experts]).view(*block_scale.shape, 32)
-            values = values * torch.exp2(block_scale - 127.0)[..., None]
+            values = e4m3fn_to_float(weight[experts], dtype=calc_dtype).view(*block_scale.shape, 32)
+            values = values * torch.exp2(block_scale - 127.0).to(calc_dtype)[..., None]
             output[experts] = values.reshape(-1, rows, cols).to(dtype)
         return output
 

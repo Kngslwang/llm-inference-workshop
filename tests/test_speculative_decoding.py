@@ -25,14 +25,18 @@ from llm_inference_workshop.engine.attention import AttentionBackend
 from llm_inference_workshop.engine.attention.flash import flash_attention
 from llm_inference_workshop.engine.attention.online import paged_attention
 from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
-from llm_inference_workshop.engine.attention.standard import standard_attention
+from llm_inference_workshop.engine.attention.standard import build_attention_mask, standard_attention
 from llm_inference_workshop.engine.compression.kv import QuantizedKVCache
 from llm_inference_workshop.engine.decoding.speculative import (
+    DraftModelProposer,
     DraftTree,
     EagleHeadAdapter,
     MedusaHeadAdapter,
+    NgramProposer,
     TreeAttentionMetadata,
+    TreeDraftProposer,
 )
+from llm_inference_workshop.engine.prefix import PrefixStrategy
 from llm_inference_workshop.engine.kv_cache import KVCacheAllocation
 from llm_inference_workshop.engine.kv_cache.contiguous import ContiguousKVCache
 from llm_inference_workshop.engine.kv_cache.paged import PagePool, PagedKVCache
@@ -639,6 +643,404 @@ class SpeculativeWebAndPresetTest(unittest.TestCase):
                 self.assertTrue(svc_draft.describe()["draft_compatible"])
             finally:
                 svc_draft.close()
+
+
+class M3OptimizationAndFixRegressionTest(unittest.TestCase):
+    def test_ngram_proposer_o1_equivalence_and_request_id_reuse(self):
+        def brute_force_ngram(history: list[int], ngram_size: int, max_draft: int) -> list[int]:
+            if max_draft <= 0 or len(history) < 2:
+                return []
+            for n in range(min(ngram_size, len(history) - 1), 0, -1):
+                needle = history[-n:]
+                for pos in range(len(history) - n - 1, -1, -1):
+                    if history[pos:pos + n] == needle:
+                        start = pos + n
+                        return history[start:min(len(history), start + max_draft)]
+            return []
+
+        for ngram_size in (1, 2, 3, 5):
+            prop = NgramProposer(ngram_size=ngram_size)
+            hist = [10, 11, 12, 13]
+            for nxt in [10, 11, 12, 14, 10, 11, 15, 10, 11, 12, 13, 10, 11]:
+                hist.append(nxt)
+                for max_draft in (1, 3, 4):
+                    self.assertEqual(
+                        prop.propose(7, hist, max_draft),
+                        brute_force_ngram(hist, ngram_size, max_draft),
+                        msg=f"n={ngram_size}, len={len(hist)}, k={max_draft}",
+                    )
+            # Non-monotonic request_id reuse: shorter history and in-place mutation
+            shorter = [10, 11, 10]
+            self.assertEqual(prop.propose(7, shorter, 3), brute_force_ngram(shorter, ngram_size, 3))
+            mutated = [5, 6, 7, 5, 6]
+            self.assertEqual(prop.propose(7, mutated, 2), brute_force_ngram(mutated, ngram_size, 2))
+            mutated[0] = 99
+            self.assertEqual(prop.propose(7, mutated, 2), brute_force_ngram(mutated, ngram_size, 2))
+            prop.clear_request(7)
+            prop.close()
+
+        # TreeDraftProposer n-gram mode O(1) vs brute-force _ngram_candidates
+        for width in (1, 2, 3):
+            for ngram_size in (1, 3, 4):
+                tree_prop = TreeDraftProposer(tree_width=width, ngram_size=ngram_size)
+                hist = [1, 2, 3, 1, 2, 4, 1, 2, 3, 1, 2, 5]
+                for step_tok in [1, 2, 3, 1]:
+                    hist.append(step_tok)
+                    state = tree_prop._update_ngram_state(42, hist)
+                    for tail in ([], [3], [3, 1], [4, 1]):
+                        self.assertEqual(
+                            tree_prop._ngram_candidates_from_state(state, hist, tail),
+                            tree_prop._ngram_candidates(hist, tail),
+                        )
+                # Non-monotonic reuse on TreeDraftProposer
+                alt = [9, 8, 9, 7, 9, 8]
+                alt_state = tree_prop._update_ngram_state(42, alt)
+                self.assertEqual(
+                    tree_prop._ngram_candidates_from_state(alt_state, alt, []),
+                    tree_prop._ngram_candidates(alt, []),
+                )
+                tree_prop.close()
+
+    def test_draft_and_tree_proposers_use_sdpa_and_batched_frontier_matches_serial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_dir = create_tiny_qwen3_checkpoint(root / "target", seed=41)
+            draft_dir = create_tiny_decoder_checkpoint(root / "draft", num_hidden_layers=2, seed=42)
+
+            with InferenceEngine.from_pretrained(EngineConfig(
+                model_id=str(target_dir), draft_model_id=str(draft_dir),
+                device="cpu", decoding="draft", attention=AttentionBackend.SDPA, speculative_tokens=3,
+            )) as eng_sdpa:
+                self.assertIsInstance(eng_sdpa.proposer, DraftModelProposer)
+                self.assertIs(eng_sdpa.proposer.attention_kernel, sdpa_attention)
+
+            with InferenceEngine.from_pretrained(EngineConfig(
+                model_id=str(target_dir), draft_model_id=str(draft_dir),
+                device="cpu", decoding="draft", attention=AttentionBackend.STANDARD, speculative_tokens=3,
+            )) as eng_std:
+                self.assertIs(eng_std.proposer.attention_kernel, standard_attention)
+
+            with InferenceEngine.from_pretrained(EngineConfig(
+                model_id=str(target_dir), draft_model_id=str(draft_dir),
+                device="cpu", decoding="tree-speculation",
+                kv_cache=KVCacheAllocation.PAGED, attention=AttentionBackend.PAGED,
+                speculative_tokens=3, tree_width=2,
+            )) as eng_tree_paged:
+                self.assertIsInstance(eng_tree_paged.proposer, TreeDraftProposer)
+                self.assertIs(eng_tree_paged.proposer.attention_kernel, sdpa_attention)
+
+            # Verify batched frontier tree construction matches sequential fork path bit-for-bit
+            draft_model = Qwen3ForCausalLM.from_pretrained(draft_dir).eval()
+            batched = TreeDraftProposer(
+                tree_width=2, draft_model=draft_model, device=torch.device("cpu"),
+                max_nodes=11, attention_kernel=sdpa_attention,
+            )
+
+            class _SerialOnlyDraft:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __call__(self, *args, **kwargs):
+                    return self._inner(*args, **kwargs)
+
+            serial = TreeDraftProposer(
+                tree_width=2, draft_model=_SerialOnlyDraft(draft_model), device=torch.device("cpu"),
+                max_nodes=11, attention_kernel=sdpa_attention,
+            )
+            try:
+                for hist in ([4, 5, 6, 7], [4, 5, 6, 7, 8, 9]):
+                    t_batched = batched.propose_tree(1, hist, 3)
+                    t_serial = serial.propose_tree(1, hist, 3)
+                    self.assertEqual(t_batched, t_serial)
+            finally:
+                batched.close()
+                serial.close()
+
+            # Verify Gemma3 (softcap + sliding_window) batched tree matches serial fallback
+            gemma_dir = _create_gemma_checkpoint(root / "gemma3", model_type="gemma3_text", seed=17)
+            from llm_inference_workshop.models.gemma import Gemma3ForCausalLM
+
+            gemma_draft = Gemma3ForCausalLM.from_pretrained(gemma_dir).eval()
+            g_batched = TreeDraftProposer(
+                tree_width=2, draft_model=gemma_draft, device=torch.device("cpu"),
+                max_nodes=10, attention_kernel=sdpa_attention,
+            )
+            g_serial = TreeDraftProposer(
+                tree_width=2, draft_model=_SerialOnlyDraft(gemma_draft), device=torch.device("cpu"),
+                max_nodes=10, attention_kernel=sdpa_attention,
+            )
+            try:
+                long_hist = list(range(4, 24))
+                self.assertEqual(
+                    g_batched.propose_tree(2, long_hist, 3),
+                    g_serial.propose_tree(2, long_hist, 3),
+                )
+            finally:
+                g_batched.close()
+                g_serial.close()
+
+    def test_build_attention_mask_tree_sliding_window_uses_logical_past(self):
+        tree = DraftTree(tokens=[1, 2, 3], parents=[-1, 0, 1], depths=[0, 1, 2])
+        meta = TreeAttentionMetadata(tree.build_mask(torch.device("cpu")))
+        # Physical past_length=4, but 6 prefix tokens were evicted -> logical_past=10.
+        # sliding_window=8: logical query positions are [10, 11, 12], physical prefix slots [0,1,2,3].
+        # For query depth 0 (pos=10): dist to slot 0..3 is [10, 9, 8, 7] -> only slot 3 (< 8) allowed.
+        # For query depth 1 (pos=11): dist to slot 0..3 is [11, 10, 9, 8] -> NONE of slots 0..3 allowed.
+        pos = torch.tensor([10, 11, 12], dtype=torch.long)
+        mask_from_kw = build_attention_mask(
+            past_length=4,
+            key_length=7,
+            device=torch.device("cpu"),
+            cache_position=pos,
+            sliding_window=8,
+            metadata=meta,
+            logical_past_length=10,
+        )
+        expected_prefix = torch.tensor(
+            [
+                [False, False, False, True],
+                [False, False, False, False],
+                [False, False, False, False],
+            ],
+            dtype=torch.bool,
+        )
+        self.assertTrue(torch.equal(mask_from_kw[:, :4], expected_prefix))
+
+        # Fallback via cache_position when logical_past_length is omitted (sdpa/online path)
+        mask_from_pos = build_attention_mask(
+            past_length=4,
+            key_length=7,
+            device=torch.device("cpu"),
+            cache_position=pos,
+            sliding_window=8,
+            metadata=meta,
+        )
+        self.assertTrue(torch.equal(mask_from_pos, mask_from_kw))
+
+        # End-to-end standard_attention and sdpa_attention agree when cache has _evicted > 0
+        torch.manual_seed(55)
+        c_std, c_sdpa = ContiguousKVCache(), ContiguousKVCache()
+        pk = torch.randn(1, 2, 4, 8)
+        pv = torch.randn(1, 2, 4, 8)
+        c_std.update(pk.clone(), pv.clone(), 0)
+        c_sdpa.update(pk.clone(), pv.clone(), 0)
+        c_std.record_eviction(0, 6)
+        c_sdpa.record_eviction(0, 6)
+        q = torch.randn(1, 2, 3, 8)
+        k = torch.randn(1, 2, 3, 8)
+        v = torch.randn(1, 2, 3, 8)
+        o_std = standard_attention(
+            q, k, v, layer_idx=0, cache=c_std, cache_position=pos,
+            attention_mask=None, scale=8 ** -0.5, metadata=meta, sliding_window=8,
+        )
+        o_sdpa = sdpa_attention(
+            q, k, v, layer_idx=0, cache=c_sdpa, cache_position=pos,
+            attention_mask=None, scale=8 ** -0.5, metadata=meta, sliding_window=8,
+        )
+        self.assertTrue(torch.allclose(o_std, o_sdpa, atol=1e-5))
+
+    def test_eagle_batched_commit_and_nonzero_attention_prefix_reuse_acceptance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cycle = (10, 11, 12, 13, 14)
+            target_dir = _create_cyclic_qwen3_checkpoint(root / "cyclic", cycle=cycle)
+            t_cfg = ModelConfig.from_directory(target_dir)
+
+            # Build EAGLE checkpoint with non-zero attention weights (q/k/v/o + fc + mlp)
+            # that still preserves the cyclic prediction so p2 achieves acceptance_rate > 0.
+            eagle_dir = root / "eagle_nonzero"
+            eagle_dir.mkdir(parents=True, exist_ok=True)
+            head_dim = t_cfg.head_dim or (t_cfg.hidden_size // t_cfg.num_attention_heads)
+            q_dim = t_cfg.num_attention_heads * head_dim
+            kv_dim = t_cfg.num_key_value_heads * head_dim
+            h = t_cfg.hidden_size
+            inter = t_cfg.intermediate_size
+            (eagle_dir / "config.json").write_text(json.dumps({
+                "model_type": t_cfg.model_type,
+                "vocab_size": t_cfg.vocab_size,
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_attention_heads": t_cfg.num_attention_heads,
+                "num_key_value_heads": t_cfg.num_key_value_heads,
+                "head_dim": head_dim,
+                "max_position_embeddings": t_cfg.max_position_embeddings,
+                "hidden_act": t_cfg.hidden_act,
+                "rms_norm_eps": t_cfg.rms_norm_eps,
+                "rope_theta": t_cfg.rope_theta,
+            }), encoding="utf-8")
+            gen = torch.Generator(device="cpu").manual_seed(123)
+            fc_w = torch.zeros((h, 2 * h))
+            fc_w[:, :h] = torch.eye(h)
+            tensors = {
+                "fc.weight": fc_w,
+                "fc.bias": torch.zeros(h),
+                "norm.weight": torch.ones(h),
+                "layer.input_layernorm.weight": torch.ones(h),
+                "layer.post_attention_layernorm.weight": torch.ones(h),
+                "layer.self_attn.q_proj.weight": torch.randn((q_dim, h), generator=gen) * 0.01,
+                "layer.self_attn.k_proj.weight": torch.randn((kv_dim, h), generator=gen) * 0.01,
+                "layer.self_attn.v_proj.weight": torch.randn((kv_dim, h), generator=gen) * 0.01,
+                "layer.self_attn.o_proj.weight": torch.randn((h, q_dim), generator=gen) * 0.01,
+                "layer.self_attn.q_norm.weight": torch.ones(head_dim),
+                "layer.self_attn.k_norm.weight": torch.ones(head_dim),
+                "layer.mlp.gate_proj.weight": torch.randn((inter, h), generator=gen) * 0.01,
+                "layer.mlp.up_proj.weight": torch.randn((inter, h), generator=gen) * 0.01,
+                "layer.mlp.down_proj.weight": torch.randn((h, inter), generator=gen) * 0.01,
+            }
+            save_file(tensors, str(eagle_dir / "eagle_head.safetensors"))
+
+            # 1. Verify batched commit_steps produces identical KV cache to sequential _step_head
+            target_model = Qwen3ForCausalLM.from_pretrained(target_dir).eval()
+            head_batched = EagleHeadAdapter(eagle_dir, target_model, torch.device("cpu"), torch.float32)
+            head_serial = EagleHeadAdapter(eagle_dir, target_model, torch.device("cpu"), torch.float32)
+            torch.manual_seed(5)
+            prior_h = torch.randn(1, 1, h)
+            seq_h = torch.randn(1, 3, h)
+            toks = [10, 11, 12, 13]
+            head_batched.commit_steps(1, toks, prior_h, seq_h, 4, attention_kernel=sdpa_attention)
+            serial_cache = ContiguousKVCache()
+            for off, tok in enumerate(toks):
+                h_in = prior_h if off == 0 else seq_h[:, off - 1:off, :]
+                head_serial._step_head(
+                    torch.tensor([[tok]], dtype=torch.long),
+                    h_in,
+                    torch.tensor([[4 + off]], dtype=torch.long),
+                    serial_cache,
+                    attention_kernel=sdpa_attention,
+                )
+            bk, bv = head_batched._caches[1]._layers[0]
+            sk, sv = serial_cache._layers[0]
+            self.assertTrue(torch.allclose(bk, sk, atol=1e-5))
+            self.assertTrue(torch.allclose(bv, sv, atol=1e-5))
+            head_batched.close()
+            head_serial.close()
+            serial_cache.close()
+
+            # 2. Multi-turn APC and Radix prefix reuse with non-zero EAGLE attention + p2 acceptance
+            p1 = [10, 11, 12, 13, 14, 10, 11, 12, 13]
+            p2 = [10, 11, 12, 13, 14, 10, 11, 12, 13, 14, 10]
+
+            def run_turns(prefix_mode: PrefixStrategy):
+                cfg = EngineConfig(
+                    model_id=str(target_dir), draft_model_id=str(eagle_dir),
+                    device="cpu", decoding="eagle", speculative_tokens=3,
+                    attention=AttentionBackend.PAGED, kv_cache=KVCacheAllocation.PAGED,
+                    page_size=4, prefix=prefix_mode,
+                )
+                with InferenceEngine.from_pretrained(cfg) as eng:
+                    r1 = _run_tokens(eng, p1, 10)
+                    r2 = _run_tokens(eng, p2, 10)
+                    # Extract reused_tokens on p2
+                    id2 = eng.submit_tokens(torch.tensor([p2], dtype=torch.long), 2, ignore_eos=True)
+                    reused2 = 0
+                    while eng.has_work:
+                        for ev in eng.step():
+                            if ev.request_id == id2:
+                                reused2 = ev.reused_tokens
+                return r1, r2, reused2
+
+            r1_none, r2_none, reused_none = run_turns(PrefixStrategy.NONE)
+            self.assertEqual(reused_none, 0)
+            self.assertGreater(r2_none["acceptance_rate"], 0.5)
+            for pfx in (PrefixStrategy.APC, PrefixStrategy.RADIX):
+                r1_p, r2_p, reused_p = run_turns(pfx)
+                self.assertGreater(reused_p, 0, msg=pfx.value)
+                self.assertGreater(r2_p["acceptance_rate"], 0.5, msg=pfx.value)
+                self.assertEqual(r1_p["output"], r1_none["output"], msg=pfx.value)
+                self.assertEqual(r2_p["output"], r2_none["output"], msg=pfx.value)
+
+    def test_sequential_sliding_window_parity_with_tree_mask_after_eviction_and_sink_window(self):
+        tree = DraftTree(tokens=[1, 2, 3, 4], parents=[-1, 0, 1, 2], depths=[0, 1, 2, 3])
+        meta = TreeAttentionMetadata(tree.build_mask(torch.device("cpu")))
+        cache_pos = torch.tensor([10, 11, 12, 13], dtype=torch.long)
+
+        def make_cache(kind: str):
+            if kind == "contiguous":
+                return ContiguousKVCache()
+            if kind == "quantized":
+                return QuantizedKVCache()
+            if kind == "paged":
+                return PagedKVCache(PagePool(page_size=4, capacity=32, int8=False))
+            return PagedKVCache(PagePool(page_size=4, capacity=32, int8=True))
+
+        # Verify zero-overhead invariant when no eviction occurs.
+        clean = ContiguousKVCache()
+        clean.update(torch.randn(1, 2, 4, 16), torch.randn(1, 2, 4, 16), 0)
+        self.assertIsNone(clean.get_prefix_positions(0))
+        clean.close()
+
+        cases = [
+            ("standard", standard_attention, "contiguous"),
+            ("sdpa", sdpa_attention, "contiguous"),
+            ("standard", standard_attention, "quantized"),
+            ("paged", paged_attention, "paged"),
+            ("paged_int8", paged_attention, "paged_int8"),
+        ]
+        for label, kernel, cache_kind in cases:
+            # 1. Direct record_eviction(0, 6) parity
+            gen = torch.Generator(device="cpu").manual_seed(17)
+            q = torch.randn((1, 4, 4, 16), generator=gen)
+            k = torch.randn((1, 2, 4, 16), generator=gen)
+            v = torch.randn((1, 2, 4, 16), generator=gen)
+            pk = torch.randn((1, 2, 4, 16), generator=gen)
+            pv = torch.randn((1, 2, 4, 16), generator=gen)
+
+            c_tree = make_cache(cache_kind)
+            c_lin = make_cache(cache_kind)
+            c_tree.update(pk.clone(), pv.clone(), 0)
+            c_lin.update(pk.clone(), pv.clone(), 0)
+            c_tree.record_eviction(0, 6)
+            c_lin.record_eviction(0, 6)
+            self.assertEqual(c_lin.get_prefix_positions(0), [0, 1, 2, 3])
+
+            seq_outs = [
+                kernel(
+                    q[:, :, step:step + 1, :], k[:, :, step:step + 1, :], v[:, :, step:step + 1, :],
+                    layer_idx=0, cache=c_lin, cache_position=torch.tensor([10 + step]),
+                    attention_mask=None, scale=0.25, metadata=None, sliding_window=6,
+                )
+                for step in range(4)
+            ]
+            ref_out = torch.cat(seq_outs, dim=-2)
+            tree_out = kernel(
+                q, k, v, layer_idx=0, cache=c_tree, cache_position=cache_pos,
+                attention_mask=None, scale=0.25, metadata=meta, sliding_window=6,
+            )
+            self.assertTrue(torch.allclose(tree_out, ref_out, atol=1e-5), msg=f"record_eviction/{label}")
+            self.assertEqual(c_lin.get_prefix_positions(0), [0, 1, 2, 3, 10, 11, 12, 13])
+            c_tree.compact_suffix(4, [0, 1, 2])
+            self.assertEqual(c_tree.get_prefix_positions(0), [0, 1, 2, 3, 10, 11, 12])
+            c_tree.close()
+            c_lin.close()
+
+            # 2. keep_sink_window(0, sink_tokens=2, window_tokens=4) on 10 tokens -> [0, 1, 6, 7, 8, 9]
+            pk10 = torch.randn((1, 2, 10, 16), generator=gen)
+            pv10 = torch.randn((1, 2, 10, 16), generator=gen)
+            c_sw_tree = make_cache(cache_kind)
+            c_sw_lin = make_cache(cache_kind)
+            c_sw_tree.update(pk10.clone(), pv10.clone(), 0)
+            c_sw_lin.update(pk10.clone(), pv10.clone(), 0)
+            self.assertEqual(c_sw_tree.keep_sink_window(0, 2, 4), 4)
+            self.assertEqual(c_sw_lin.keep_sink_window(0, 2, 4), 4)
+            self.assertEqual(c_sw_lin.get_prefix_positions(0), [0, 1, 6, 7, 8, 9])
+
+            seq_sw_outs = [
+                kernel(
+                    q[:, :, step:step + 1, :], k[:, :, step:step + 1, :], v[:, :, step:step + 1, :],
+                    layer_idx=0, cache=c_sw_lin, cache_position=torch.tensor([10 + step]),
+                    attention_mask=None, scale=0.25, metadata=None, sliding_window=6,
+                )
+                for step in range(4)
+            ]
+            ref_sw_out = torch.cat(seq_sw_outs, dim=-2)
+            tree_sw_out = kernel(
+                q, k, v, layer_idx=0, cache=c_sw_tree, cache_position=cache_pos,
+                attention_mask=None, scale=0.25, metadata=meta, sliding_window=6,
+            )
+            self.assertTrue(torch.allclose(tree_sw_out, ref_sw_out, atol=1e-5), msg=f"keep_sink_window/{label}")
+            self.assertEqual(c_sw_lin.get_prefix_positions(0), [0, 1, 6, 7, 8, 9, 10, 11, 12, 13])
+            c_sw_tree.close()
+            c_sw_lin.close()
 
 
 if __name__ == "__main__":

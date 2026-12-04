@@ -33,6 +33,8 @@ class DecodeSlot:
         return self.lengths[layer_idx]
 
     def update(self, key, value, layer_idx):
+        if key.size(0) != 1:
+            raise ValueError("DecodeSlot.update expects batch size 1 tensors")
         start = self.lengths[layer_idx]
         end = start + key.size(-2)
         if end > self.decoder.capacity:
@@ -119,7 +121,8 @@ class GraphDecoder:
     """Own per-layer KV buffers and one graph per encountered batch size."""
 
     def __init__(self, model, slots, device, *, context_limit=None, scope=GraphScope.DECODER):
-        self.flash_kv = load_flash_kv()
+        if slots < 1:
+            raise ValueError("flash-graph requires at least one decode slot")
         self.model = model
         self.device = device
         self.slots = slots
@@ -129,17 +132,40 @@ class GraphDecoder:
         self.graphs = {}
         self.storage = None
         self.capacity = 0
-        self.capture_stream = torch.cuda.Stream(device=device)
         config = model.config
         spec = get_model_spec(config.model_type)
-        if not spec.supports_flash_graph or (config.use_sliding_window and config.sliding_window is not None):
+        has_sliding_window = (
+            (config.use_sliding_window and config.sliding_window is not None)
+            or (config.model_type == "mistral" and config.sliding_window is not None)
+        )
+        layers = getattr(getattr(model, "model", None), "layers", ())
+        has_layer_unsupported = any(
+            getattr(getattr(layer, "self_attn", None), "sliding_window", None) is not None
+            or getattr(getattr(layer, "self_attn", None), "attn_logit_softcapping", None) is not None
+            for layer in layers
+        )
+        if (
+            not spec.supports_flash_graph
+            or has_sliding_window
+            or config.attn_logit_softcapping is not None
+            or config.final_logit_softcapping is not None
+            or has_layer_unsupported
+        ):
             raise ValueError("flash-graph requires a full-attention dense decoder checkpoint")
         self.head_dim = config.head_dim or config.hidden_size // config.num_attention_heads
-        self.dtype = model.get_input_embeddings().weight.dtype
+        emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+        weight = getattr(emb, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            raise ValueError("flash-graph requires floating-point embedding weights")
+        self.dtype = weight.dtype
         if self.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("flash-graph requires FP16 or BF16 model weights")
+        self.flash_kv = load_flash_kv()
+        self.capture_stream = torch.cuda.Stream(device=device)
 
     def reserve(self, length):
+        if not self.free:
+            raise RuntimeError("flash-graph decode slot pool is exhausted")
         if length > self.capacity:
             config = self.model.config
             capacity = self.context_limit or min(
@@ -156,7 +182,11 @@ class GraphDecoder:
         return DecodeSlot(self, self.free.pop())
 
     def decode(self, requests):
+        if not requests:
+            raise ValueError("decode requires at least one request")
         batch = len(requests)
+        if batch > self.slots:
+            raise ValueError(f"decode batch size {batch} exceeds reserved slots ({self.slots})")
         graph = self.graphs.get(batch)
         if graph is None:
             graph = DecodeGraph(self, batch)

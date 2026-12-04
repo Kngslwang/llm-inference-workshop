@@ -398,6 +398,68 @@ class CLIBenchAndNanoFailureTest(unittest.TestCase):
             self.assertIn("CUDA", combined)
             self.assertNotIn("Traceback (most recent call last)", combined)
 
+    def test_inference_service_eos_step_telemetry(self):
+        from tests import create_tiny_decoder_checkpoint
+        from safetensors.torch import save_file
+        from llm_inference_workshop.models.config import ModelConfig
+        from llm_inference_workshop.models.qwen3 import Qwen3ForCausalLM
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = create_tiny_decoder_checkpoint(
+                Path(tmp) / "eos_tele", torch_dtype="float32", tie_word_embeddings=False, seed=7,
+            )
+            model = Qwen3ForCausalLM(ModelConfig.from_directory(ckpt))
+            eos_id = model.config.eos_token_id
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.zero_()
+                model.model.norm.weight.fill_(1.0)
+                for layer in model.model.layers:
+                    layer.input_layernorm.weight.fill_(1.0)
+                    layer.post_attention_layernorm.weight.fill_(1.0)
+                    layer.self_attn.q_norm.weight.fill_(1.0)
+                    layer.self_attn.k_norm.weight.fill_(1.0)
+                # Token 5 -> predicts token 6 (non-EOS on prefill); token 6 -> predicts eos_id (EOS on decode step 1)
+                model.model.embed_tokens.weight[5, 0] = 1.0
+                model.model.embed_tokens.weight[6, 1] = 1.0
+                model.lm_head.weight[6, 0] = 10.0
+                model.lm_head.weight[eos_id, 1] = 10.0
+            save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(ckpt / "model.safetensors"))
+
+            svc = InferenceService(
+                EngineConfig(model_id=str(ckpt), device="cpu", attention=AttentionBackend.SDPA),
+                torch.device("cpu"),
+            )
+            try:
+                base_sel = _default_selections(svc)
+                job_eos = {
+                    "prompt_token_ids": [[5]],
+                    "max_new_tokens": 5,
+                    "selections": base_sel,
+                    "ignore_eos": False,
+                }
+                done_eos = [ev for ev in _run_service_job(svc, job_eos) if ev["type"] == "done"][0]
+                m_eos = done_eos["metrics"]
+                self.assertEqual(m_eos["output_tokens"], 1)
+                self.assertEqual(m_eos["decode_steps"], 1)
+                self.assertEqual(m_eos["decode_emitted_tokens"], 1)
+                self.assertAlmostEqual(m_eos["tokens_per_step"], 1.0)
+
+                job_no_eos = {
+                    "prompt_token_ids": [[5]],
+                    "max_new_tokens": 5,
+                    "selections": base_sel,
+                    "ignore_eos": True,
+                }
+                done_no_eos = [ev for ev in _run_service_job(svc, job_no_eos) if ev["type"] == "done"][0]
+                m_no = done_no_eos["metrics"]
+                self.assertEqual(m_no["output_tokens"], 5)
+                self.assertEqual(m_no["decode_steps"], 4)
+                self.assertEqual(m_no["decode_emitted_tokens"], 4)
+                self.assertAlmostEqual(m_no["tokens_per_step"], 1.0)
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

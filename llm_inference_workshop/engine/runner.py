@@ -17,7 +17,7 @@ from .compression.kv import QuantizedKVCache
 from .compression.prefill import PrefillCompressionContext, SinkWindowCompressor
 from .decoding import DecodingStrategy
 from .decoding.cuda_graph import GraphDecoder, load_flash_kv
-from .decoding.greedy import load_model, resolve_target_device, validate_token_budget
+from .decoding.greedy import load_model, preferred_torch_dtype, resolve_target_device, validate_token_budget
 from .decoding.speculative import (
     DraftModelProposer,
     EagleHeadAdapter,
@@ -40,6 +40,7 @@ from ..config import CompressionConfig
 from ..models._decoder import _logical_seq_length
 from ..models.checkpoint import resolve_checkpoint
 from ..models.config import ModelConfig
+from ..models.registry import get_model_spec
 from ..utils.tokenizer import load_tokenizer
 
 PARALLEL_LAYER_VALUES = {"tensor_parallel", "vocab_parallel", "row_parallel"}
@@ -63,6 +64,124 @@ class Request:
     decode_steps: int = 0
     last_hidden: Optional[torch.Tensor] = None
     prefill_kv_retained_ratio: Optional[float] = None
+    prefill_obs_queries: Optional[dict[int, torch.Tensor]] = field(default=None, repr=False)
+    _spec_history: Optional[list] = field(default=None, repr=False)
+
+
+class _RaggedSpecCacheAdapter:
+    """Adapt per-layer ragged KV caches (e.g. FastV) to linear/tree speculative verifiers."""
+
+    def __init__(self, cache):
+        self._cache = cache
+
+    def truncate(self, length: int) -> None:
+        drop_count = self._cache.get_seq_length(0) - length
+        if drop_count < 0:
+            raise ValueError("cache length must be within the stored sequence")
+        self._cache.truncate_suffix(drop_count)
+
+    def compact_suffix(self, base_len: int, keep_offsets: list[int]) -> None:
+        suffix_len = self._cache.get_seq_length(0) - base_len
+        if suffix_len < 0:
+            raise ValueError("base_len exceeds stored cache length")
+        self._cache.compact_suffix_tail(suffix_len, keep_offsets)
+
+    def __getattr__(self, name: str):
+        return getattr(self._cache, name)
+
+
+class _RaggedPagedSpecCacheAdapter(PagedKVCache):
+    """PagedKVCache-typed ragged adapter so isinstance(cache, PagedKVCache) holds in paged_attention."""
+
+    def __init__(self, cache: PagedKVCache):
+        self._cache = cache
+
+    @property
+    def pool(self):
+        return self._cache.pool
+
+    @property
+    def tables(self):
+        return self._cache.tables
+
+    @property
+    def lengths(self):
+        return self._cache.lengths
+
+    @property
+    def _evicted(self):
+        return self._cache._evicted
+
+    @property
+    def _positions(self):
+        return self._cache._positions
+
+    @property
+    def _dtype(self):
+        return self._cache._dtype
+
+    @_dtype.setter
+    def _dtype(self, value):
+        self._cache._dtype = value
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self._cache.get_seq_length(layer_idx)
+
+    def get_logical_length(self, layer_idx: int = 0) -> int:
+        return self._cache.get_logical_length(layer_idx)
+
+    def get_prefix_positions(self, layer_idx: int = 0) -> Optional[list[int]]:
+        return self._cache.get_prefix_positions(layer_idx)
+
+    def record_eviction(
+        self, layer_idx: int, dropped: int, *, kept_positions: Optional[list[int]] = None,
+    ) -> None:
+        self._cache.record_eviction(layer_idx, dropped, kept_positions=kept_positions)
+
+    def append(self, key, value, layer_idx):
+        self._cache.append(key, value, layer_idx)
+
+    def blocks(self, layer_idx, dtype):
+        return self._cache.blocks(layer_idx, dtype)
+
+    def update(self, key, value, layer_idx):
+        return self._cache.update(key, value, layer_idx)
+
+    def get_keys(self, layer_idx: int, *, dtype=None):
+        return self._cache.get_keys(layer_idx, dtype=dtype)
+
+    def keep_indices(self, layer_idx: int, indices) -> int:
+        return self._cache.keep_indices(layer_idx, indices)
+
+    def keep_sink_window(self, layer_idx: int, sink_tokens: int, window_tokens: int) -> int:
+        return self._cache.keep_sink_window(layer_idx, sink_tokens, window_tokens)
+
+    def truncate(self, length: int) -> None:
+        drop_count = self._cache.get_seq_length(0) - length
+        if drop_count < 0:
+            raise ValueError("cache length must be within the stored sequence")
+        self._cache.truncate_suffix(drop_count)
+
+    def compact_suffix(self, base_len: int, keep_offsets: list[int]) -> None:
+        suffix_len = self._cache.get_seq_length(0) - base_len
+        if suffix_len < 0:
+            raise ValueError("base_len exceeds stored cache length")
+        self._cache.compact_suffix_tail(suffix_len, keep_offsets)
+
+    def truncate_suffix(self, drop_count: int) -> None:
+        self._cache.truncate_suffix(drop_count)
+
+    def compact_suffix_tail(self, suffix_len: int, keep_offsets: list[int]) -> None:
+        self._cache.compact_suffix_tail(suffix_len, keep_offsets)
+
+    def fork(self, length: int):
+        return self._cache.fork(length)
+
+    def close(self) -> None:
+        self._cache.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._cache, name)
 
 
 @dataclass(frozen=True)
@@ -85,7 +204,13 @@ class InferenceEngine:
         self.tokenizer = tokenizer
         self.options = options
         self.device = torch.device(device)
-        self.validate(options, self.device, has_draft_model=draft_model is not None)
+        self.validate(
+            options,
+            self.device,
+            has_draft_model=draft_model is not None,
+            num_hidden_layers=getattr(getattr(model, "config", None), "num_hidden_layers", None),
+            model_config=getattr(model, "config", None),
+        )
         if options.max_sequence_tokens is not None and options.max_sequence_tokens > model.config.max_position_embeddings:
             raise ValueError("max_sequence_tokens exceeds the checkpoint context length")
         self.decoding = DecodingStrategy(options.decoding)
@@ -146,13 +271,56 @@ class InferenceEngine:
         if tokenizer.eos_token_id is not None:
             self.stop_ids.add(tokenizer.eos_token_id)
 
+    @staticmethod
+    def _probe_model_dtype(model, device: torch.device) -> torch.dtype:
+        if hasattr(model, "get_input_embeddings"):
+            emb = model.get_input_embeddings()
+            if emb is not None:
+                emb_dtype = getattr(emb, "dtype", None)
+                if isinstance(emb_dtype, torch.dtype) and emb_dtype.is_floating_point:
+                    return emb_dtype
+                weight = getattr(emb, "weight", None)
+                if isinstance(weight, torch.Tensor) and weight.is_floating_point():
+                    return weight.dtype
+        for param in model.parameters():
+            if param.is_floating_point():
+                return param.dtype
+        pref = preferred_torch_dtype(device, getattr(model, "config", None))
+        if isinstance(pref, torch.dtype):
+            return pref
+        dtype_name = getattr(getattr(model, "config", None), "torch_dtype", None)
+        return {
+            "bfloat16": torch.bfloat16,
+            "float16": torch.float16,
+            "float32": torch.float32,
+        }.get(dtype_name, torch.float32)
+
     def _build_proposer(self, options, model, draft_model):
+        draft_attention = (
+            AttentionBackend.STANDARD
+            if AttentionBackend(options.attention) is AttentionBackend.STANDARD
+            else AttentionBackend.SDPA
+        )
+        draft_kernel = (
+            standard_attention
+            if draft_attention is AttentionBackend.STANDARD
+            else sdpa_attention
+        )
+
         def resolve_draft_decoder():
             if draft_model is not None:
                 if draft_model.config.vocab_size != model.config.vocab_size:
                     raise ValueError("draft model vocab_size must match target model")
                 return draft_model
             draft_ckpt = resolve_checkpoint(options.draft_model_id)
+            if (
+                not options.compression.weight_quantization
+                and (
+                    options.draft_model_id == options.model_id
+                    or draft_ckpt == resolve_checkpoint(options.model_id)
+                )
+            ):
+                return model
             draft_cfg = ModelConfig.from_directory(draft_ckpt)
             if draft_cfg.vocab_size != model.config.vocab_size:
                 raise ValueError("draft model vocab_size must match target model")
@@ -162,20 +330,20 @@ class InferenceEngine:
                 draft_model_id=None,
                 decoding="normal",
                 prefix="none",
-                attention="standard",
+                attention=draft_attention.value,
                 kv_cache="contiguous",
                 graph_scope="decoder",
                 compression=CompressionConfig(),
             )
             return load_model(draft_ckpt, draft_cfg, self.device, draft_options)
 
-        target_dtype = next((param.dtype for param in model.parameters()), torch.float32)
+        target_dtype = self._probe_model_dtype(model, self.device)
         if self.decoding is DecodingStrategy.NORMAL:
             return None
         if self.decoding is DecodingStrategy.NGRAM:
             return NgramProposer(ngram_size=options.ngram_size)
         if self.decoding is DecodingStrategy.DRAFT:
-            return DraftModelProposer(resolve_draft_decoder(), self.device)
+            return DraftModelProposer(resolve_draft_decoder(), self.device, attention_kernel=draft_kernel)
         if self.decoding is DecodingStrategy.TREE_SPECULATION:
             loaded_draft = resolve_draft_decoder() if (draft_model is not None or options.draft_model_id) else None
             return TreeDraftProposer(
@@ -183,6 +351,7 @@ class InferenceEngine:
                 ngram_size=options.ngram_size,
                 draft_model=loaded_draft,
                 device=self.device,
+                attention_kernel=draft_kernel,
             )
         if self.decoding is DecodingStrategy.MEDUSA:
             head_dir = resolve_checkpoint(
@@ -214,7 +383,15 @@ class InferenceEngine:
         return options
 
     @classmethod
-    def validate(cls, options, device, *, has_draft_model=False):
+    def validate(
+        cls,
+        options,
+        device,
+        *,
+        has_draft_model=False,
+        num_hidden_layers: Optional[int] = None,
+        model_config=None,
+    ):
         device_type = getattr(device, "type", str(device).split(":")[0])
         if device_type == "mlx":
             validate_mlx_options(options)
@@ -249,6 +426,19 @@ class InferenceEngine:
             ):
                 raise ValueError("flash-graph requires single-device unsharded layers, contiguous KV, "
                                  "no prefix reuse, and uncompressed weights and KV")
+            if model_config is not None:
+                spec = get_model_spec(model_config.model_type)
+                has_sliding_window = (
+                    (model_config.use_sliding_window and model_config.sliding_window is not None)
+                    or (model_config.model_type == "mistral" and model_config.sliding_window is not None)
+                )
+                if (
+                    not spec.supports_flash_graph
+                    or has_sliding_window
+                    or model_config.attn_logit_softcapping is not None
+                    or model_config.final_logit_softcapping is not None
+                ):
+                    raise ValueError("flash-graph requires a full-attention dense decoder checkpoint")
             load_flash_kv()
         if shard and parallel in (ParallelismStrategy.CONTEXT, ParallelismStrategy.PIPELINE, ParallelismStrategy.EXPERT):
             raise ValueError(f"{parallel.value} cannot be combined with tensor-sharded layer choices")
@@ -269,6 +459,12 @@ class InferenceEngine:
                 raise ValueError("prefill compression requires single-device unsharded layers")
             if options.prefix != PrefixStrategy.NONE:
                 raise ValueError("prefill compression requires prefix=none")
+            if prefill_comp is PrefillCompressionStrategy.FASTV and num_hidden_layers is not None:
+                if not 1 <= options.fastv_layer < num_hidden_layers:
+                    raise ValueError(
+                        f"fastv_layer ({options.fastv_layer}) must be in [1, {num_hidden_layers - 1}] "
+                        f"for model with {num_hidden_layers} hidden layers"
+                    )
         decoding = DecodingStrategy(options.decoding)
         if decoding is DecodingStrategy.DFLASH:
             raise ValueError("decoding=dflash is not supported")
@@ -296,6 +492,12 @@ class InferenceEngine:
         options = cls.effective_options(options)
         checkpoint = resolve_checkpoint(options.model_id)
         config = ModelConfig.from_directory(checkpoint)
+        cls.validate(
+            options,
+            target,
+            num_hidden_layers=config.num_hidden_layers,
+            model_config=config,
+        )
         model = load_model(checkpoint, config, target, options)
         return cls(model, load_tokenizer(options.model_id), options, target)
 
@@ -323,6 +525,7 @@ class InferenceEngine:
         request = self.scheduler.remove(request_id)
         if request is None:
             return False
+        request.prefill_obs_queries = None
         if self.proposer is not None:
             self.proposer.clear_request(request_id)
         if request.cache is not None:
@@ -390,6 +593,7 @@ class InferenceEngine:
             if req.prefilled < len(req.prompt):
                 continue
             if consumed:
+                req.prefill_obs_queries = None
                 req.prefill_kv_retained_ratio = self._compute_kv_retained_ratio(req.cache)
                 self.prefix.remember(req.prompt, req.cache)
             stopped = not req.ignore_eos and token in self.stop_ids
@@ -422,6 +626,7 @@ class InferenceEngine:
                 req.prefilled += consumed
                 if req.prefilled < len(req.prompt):
                     continue
+                req.prefill_obs_queries = None
                 if hidden_rows is not None:
                     req.last_hidden = hidden_rows[idx:idx + 1]
                 req.prefill_kv_retained_ratio = self._compute_kv_retained_ratio(req.cache)
@@ -440,6 +645,13 @@ class InferenceEngine:
             events.extend(self._speculative_decode_step(req))
         return events
 
+    def _wrap_spec_cache(self, cache):
+        if self.prefill_compression is not PrefillCompressionStrategy.FASTV:
+            return cache
+        if isinstance(cache, PagedKVCache):
+            return _RaggedPagedSpecCacheAdapter(cache)
+        return _RaggedSpecCacheAdapter(cache)
+
     def _speculative_decode_step(self, req):
         remaining = req.limit - len(req.output)
         if remaining <= 0:
@@ -448,9 +660,11 @@ class InferenceEngine:
         max_seq = self.options.max_sequence_tokens or self.model.config.max_position_embeddings
         max_draft = min(self.options.speculative_tokens, remaining - 1, max(0, max_seq - (base_logical + 1)))
         if self.pool is not None:
-            free_pages = max(0, self.pool.capacity - self.pool.live.get(0, 0))
-            free_slack = free_pages * self.pool.page_size + (
-                (-req.cache.get_seq_length()) % self.pool.page_size
+            num_layers = self.model.config.num_hidden_layers
+            free_slack = min(
+                max(0, self.pool.capacity - self.pool.live.get(layer_idx, 0)) * self.pool.page_size
+                + ((-req.cache.get_seq_length(layer_idx)) % self.pool.page_size)
+                for layer_idx in range(num_layers)
             )
             max_draft = min(max_draft, max(0, free_slack - 1))
             max_tree_nodes = max(1, min(max_seq - base_logical, free_slack))
@@ -458,23 +672,27 @@ class InferenceEngine:
             max_tree_nodes = max(1, max_seq - base_logical)
 
         last_tok = req.output[-1]
-        history = list(req.prompt) + req.output
+        verify_cache = self._wrap_spec_cache(req.cache)
         if self.decoding in (DecodingStrategy.NGRAM, DecodingStrategy.DRAFT):
-            drafts = self.proposer.propose(req.id, history, max_draft)
+            if req._spec_history is None:
+                req._spec_history = [*req.prompt, *req.output]
+            drafts = self.proposer.propose(req.id, req._spec_history, max_draft)
             res = verify_linear(
-                self.model, req.cache, last_tok, drafts, attention_kernel=self.attention, device=self.device,
+                self.model, verify_cache, last_tok, drafts, attention_kernel=self.attention, device=self.device,
             )
         elif self.decoding is DecodingStrategy.TREE_SPECULATION:
+            if req._spec_history is None:
+                req._spec_history = [*req.prompt, *req.output]
             tree = self.proposer.propose_tree(
-                req.id, history, max_draft, max_nodes=min(self.proposer.max_nodes, max_tree_nodes),
+                req.id, req._spec_history, max_draft, max_nodes=min(self.proposer.max_nodes, max_tree_nodes),
             )
             res = verify_tree(
-                self.model, req.cache, tree, attention_kernel=self.attention, device=self.device,
+                self.model, verify_cache, tree, attention_kernel=self.attention, device=self.device,
             )
         elif self.decoding is DecodingStrategy.MEDUSA:
             drafts = self.proposer.propose(req.id, req.last_hidden, max_draft)
             res = verify_linear(
-                self.model, req.cache, last_tok, drafts, attention_kernel=self.attention,
+                self.model, verify_cache, last_tok, drafts, attention_kernel=self.attention,
                 device=self.device, return_hidden=True,
             )
             req.last_hidden = res.last_hidden
@@ -484,7 +702,7 @@ class InferenceEngine:
                 req.id, last_tok, prior_hidden, base_logical, max_draft, attention_kernel=self.attention,
             )
             res = verify_linear(
-                self.model, req.cache, last_tok, drafts, attention_kernel=self.attention,
+                self.model, verify_cache, last_tok, drafts, attention_kernel=self.attention,
                 device=self.device, return_hidden=True,
             )
             self.proposer.commit_steps(
@@ -503,6 +721,8 @@ class InferenceEngine:
             stopped = not req.ignore_eos and token in self.stop_ids
             if not stopped:
                 req.output.append(token)
+                if req._spec_history is not None:
+                    req._spec_history.append(token)
             finished = stopped or len(req.output) == req.limit
             events.append(GenerationEvent(
                 req.id, None if stopped else token, finished, req.reused,
@@ -515,17 +735,23 @@ class InferenceEngine:
                 break
         return events
 
-    def _make_prefill_context(self, req):
+    def _make_prefill_context(self, req, *, chunk_start: int = 0, chunk_end: Optional[int] = None):
         if self.prefill_compression is PrefillCompressionStrategy.NONE:
             return None
-        prune_after_layer = min(self.options.fastv_layer - 1, max(0, self.model.config.num_hidden_layers - 2))
+        if self.prefill_compression is PrefillCompressionStrategy.SNAPKV and req.prefill_obs_queries is None:
+            req.prefill_obs_queries = {}
+        prune_after_layer = self.options.fastv_layer - 1
         return PrefillCompressionContext(
             strategy=self.prefill_compression,
             sink_tokens=self.options.prefill_sink_tokens,
             window_tokens=self.options.prefill_window_tokens,
             keep_ratio=self.options.prefill_keep_ratio,
             prune_after_layer=prune_after_layer,
-            is_first_chunk=(req.prefilled == 0),
+            is_first_chunk=(chunk_start == 0),
+            total_prompt_tokens=len(req.prompt),
+            chunk_start=chunk_start,
+            chunk_end=len(req.prompt) if chunk_end is None else chunk_end,
+            obs_queries=req.prefill_obs_queries,
         )
 
     def _compute_kv_retained_ratio(self, cache):
@@ -537,7 +763,11 @@ class InferenceEngine:
         return (physical / logical) if logical > 0 else 1.0
 
     def _run_compressed_prefill_chunk(self, req, tokens, *, return_hidden_states=False):
-        ctx = self._make_prefill_context(req)
+        ctx = self._make_prefill_context(
+            req,
+            chunk_start=req.prefilled,
+            chunk_end=req.prefilled + tokens.numel(),
+        )
         hidden_kw = {"return_hidden_states": True} if return_hidden_states else {}
         result = self.model(
             tokens[None],

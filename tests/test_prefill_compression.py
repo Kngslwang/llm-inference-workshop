@@ -11,13 +11,17 @@ from urllib.request import ProxyHandler, Request, build_opener
 import torch
 
 from tests import REPO_ROOT, create_tiny_decoder_checkpoint, create_tiny_qwen3_checkpoint
-from tests.test_model_families import _create_gemma_checkpoint, _create_inkling2_checkpoint
+from tests.test_model_families import _create_gemma_checkpoint, _create_inkling2_checkpoint, _create_qwen2_checkpoint
+from tests.test_speculative_decoding import _create_eagle_head_checkpoint, _create_medusa_head_checkpoint
 from llm_inference_workshop.cli import read_config
 from llm_inference_workshop.config import CompressionConfig, EngineConfig
 from llm_inference_workshop.engine.attention import AttentionBackend
+from llm_inference_workshop.engine.attention.online import paged_attention
+from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
+from llm_inference_workshop.engine.attention.standard import build_attention_mask, standard_attention
 from llm_inference_workshop.engine.compression import PrefillCompressionStrategy
 from llm_inference_workshop.engine.compression.kv import QuantizedKVCache
-from llm_inference_workshop.engine.compression.prefill import PrefillCompressionContext
+from llm_inference_workshop.engine.compression.prefill import PrefillCompressionContext, SnapKVCompressor
 from llm_inference_workshop.engine.kv_cache import KVCacheAllocation
 from llm_inference_workshop.engine.kv_cache.contiguous import ContiguousKVCache
 from llm_inference_workshop.engine.kv_cache.paged import PagePool, PagedKVCache
@@ -25,6 +29,8 @@ from llm_inference_workshop.engine.parallelism import ParallelismStrategy
 from llm_inference_workshop.engine.prefix import PrefixStrategy
 from llm_inference_workshop.engine.runner import InferenceEngine
 from llm_inference_workshop.models._decoder import _logical_seq_length
+from llm_inference_workshop.models.config import ModelConfig
+from llm_inference_workshop.models.qwen2 import Qwen2ForCausalLM
 from llm_inference_workshop.models.qwen3 import Qwen3ForCausalLM
 from llm_inference_workshop.web.__main__ import WebServer
 from llm_inference_workshop.web.inference import InferenceService
@@ -274,6 +280,265 @@ class PrefillCompressionEngineTest(unittest.TestCase):
             inkling_dir = _create_inkling2_checkpoint(Path(tmp) / "inkling", seed=5)
             with self.assertRaisesRegex(ValueError, "Inkling-2-Loop"):
                 InferenceEngine.from_pretrained(EngineConfig(model_id=str(inkling_dir), device="cpu", compression=snapkv))
+
+    def test_snapkv_chunked_prefill_preserves_budget_and_matches_single_chunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = create_tiny_decoder_checkpoint(Path(tmp) / "q3_snapkv_chunk", num_hidden_layers=3, seed=31)
+            prompt = [((i * 7) % 60) + 4 for i in range(48)]
+            single_cfg = EngineConfig(
+                model_id=str(ckpt), device="cpu", attention=AttentionBackend.SDPA,
+                prefill_chunk_size=64,
+                compression=CompressionConfig(prefill_compression="snapkv"),
+                prefill_sink_tokens=4, prefill_window_tokens=12, prefill_keep_ratio=0.5,
+            )
+            with InferenceEngine.from_pretrained(single_cfg) as eng_ref:
+                ref_res = _run_prefill_compressed(eng_ref, prompt, 8)
+            self.assertAlmostEqual(ref_res["kv_retained_ratio"], 0.5, places=4)
+
+            for chunk_size in (16, 8, 47):
+                with self.subTest(chunk_size=chunk_size):
+                    chunk_cfg = EngineConfig(
+                        model_id=str(ckpt), device="cpu", attention=AttentionBackend.SDPA,
+                        prefill_chunk_size=chunk_size,
+                        compression=CompressionConfig(prefill_compression="snapkv"),
+                        prefill_sink_tokens=4, prefill_window_tokens=12, prefill_keep_ratio=0.5,
+                    )
+                    with InferenceEngine.from_pretrained(chunk_cfg) as eng_chunk:
+                        tokens = torch.tensor([prompt], dtype=torch.long)
+                        req_id = eng_chunk.submit_tokens(tokens, 8, ignore_eos=True)
+                        req = eng_chunk.scheduler.waiting[req_id][1]
+                        out_ids = []
+                        kv_ratio = None
+                        while eng_chunk.has_work:
+                            for ev in eng_chunk.step():
+                                if ev.request_id != req_id:
+                                    continue
+                                if ev.kv_retained_ratio is not None:
+                                    kv_ratio = ev.kv_retained_ratio
+                                    self.assertIsNone(req.prefill_obs_queries)
+                                if ev.token_id is not None:
+                                    out_ids.append(ev.token_id)
+                        self.assertAlmostEqual(kv_ratio, ref_res["kv_retained_ratio"], places=4)
+                        self.assertEqual(out_ids, ref_res["output"])
+
+            # Canceling mid-prefill clears buffered observation queries cleanly.
+            with InferenceEngine.from_pretrained(EngineConfig(
+                model_id=str(ckpt), device="cpu", attention=AttentionBackend.SDPA,
+                prefill_chunk_size=8,
+                compression=CompressionConfig(prefill_compression="snapkv"),
+                prefill_sink_tokens=4, prefill_window_tokens=12, prefill_keep_ratio=0.5,
+            )) as eng_cancel:
+                rid = eng_cancel.submit_tokens(torch.tensor([prompt], dtype=torch.long), 4, ignore_eos=True)
+                req = eng_cancel.scheduler.waiting[rid][1]
+                for _ in range(5):
+                    eng_cancel.step()
+                self.assertIsNotNone(req.prefill_obs_queries)
+                self.assertTrue(eng_cancel.cancel(rid))
+                self.assertIsNone(req.prefill_obs_queries)
+
+    def test_snapkv_mid_budget_zero_skips_get_keys_and_scoring(self):
+        torch.manual_seed(19)
+        q = torch.randn((1, 4, 12, 8))
+        k = torch.randn((1, 2, 32, 8))
+        v = torch.randn((1, 2, 32, 8))
+        pool = PagePool(page_size=4, capacity=16, int8=True)
+        for cache in (ContiguousKVCache(), QuantizedKVCache(), PagedKVCache(pool)):
+            cache.update(k.clone(), v.clone(), 0)
+            with patch.object(cache, "get_keys", side_effect=AssertionError("get_keys must not be called")) as spy:
+                dropped = SnapKVCompressor.score_and_compress_layer(
+                    q, cache, 0, scale=8 ** -0.5, sink_tokens=4, window_tokens=12, keep_ratio=0.5,
+                )
+            spy.assert_not_called()
+            self.assertEqual(dropped, 16)
+            self.assertEqual(cache.get_seq_length(0), 16)
+            self.assertEqual(cache.get_logical_length(0), 32)
+            cache.close()
+        self.assertEqual(pool.live.get(0, 0), 0)
+
+    def test_fastv_layer_bounds_validation(self):
+        fastv = CompressionConfig(prefill_compression="fastv")
+        with self.assertRaisesRegex(ValueError, "fastv_layer"):
+            InferenceEngine.validate(
+                EngineConfig(compression=fastv, fastv_layer=3), "cpu", num_hidden_layers=3,
+            )
+        with self.assertRaisesRegex(ValueError, "fastv_layer"):
+            InferenceEngine.validate(
+                EngineConfig(compression=fastv, fastv_layer=99), "cpu", num_hidden_layers=28,
+            )
+        # Valid fastv_layer passes
+        InferenceEngine.validate(
+            EngineConfig(compression=fastv, fastv_layer=2), "cpu", num_hidden_layers=3,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = create_tiny_decoder_checkpoint(Path(tmp) / "q3_fastv_bounds", num_hidden_layers=3, seed=23)
+            for bad_layer in (3, 99):
+                with self.assertRaisesRegex(ValueError, "fastv_layer"):
+                    InferenceEngine.from_pretrained(EngineConfig(
+                        model_id=str(ckpt), device="cpu", attention=AttentionBackend.SDPA,
+                        compression=fastv, fastv_layer=bad_layer,
+                    ))
+            # Non-fastv engines with 2 layers keep default fastv_layer=2 without error.
+            ckpt2 = create_tiny_decoder_checkpoint(Path(tmp) / "q3_2l", num_hidden_layers=2, seed=24)
+            with InferenceEngine.from_pretrained(EngineConfig(model_id=str(ckpt2), device="cpu")) as eng2:
+                self.assertEqual(eng2.model.config.num_hidden_layers, 2)
+
+    def test_fastv_speculative_decoding_parity_all_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt = create_tiny_decoder_checkpoint(root / "q3_fastv_spec", num_hidden_layers=3, seed=43)
+            cfg_obj = ModelConfig.from_directory(ckpt)
+            medusa_dir = _create_medusa_head_checkpoint(root / "medusa", cfg_obj, num_heads=3, num_layers=1, share_lm_head=True)
+            eagle_dir = _create_eagle_head_checkpoint(root / "eagle", cfg_obj, identity_token_bridge=False)
+            prompt = [4, 5, 6, 7] * 8  # 32 tokens with repeating n-grams
+
+            for kv_alloc, attn, kvq in (
+                (KVCacheAllocation.CONTIGUOUS, AttentionBackend.SDPA, None),
+                (KVCacheAllocation.CONTIGUOUS, AttentionBackend.SDPA, "int8"),
+                (KVCacheAllocation.PAGED, AttentionBackend.PAGED, None),
+                (KVCacheAllocation.PAGED, AttentionBackend.PAGED, "int8"),
+            ):
+                base_cfg = EngineConfig(
+                    model_id=str(ckpt), device="cpu", kv_cache=kv_alloc, attention=attn,
+                    page_size=4, max_cache_pages=128,
+                    compression=CompressionConfig(kv_cache_quantization=kvq, prefill_compression="fastv"),
+                    prefill_sink_tokens=2, prefill_keep_ratio=0.5, fastv_layer=2,
+                )
+                with InferenceEngine.from_pretrained(base_cfg) as eng_ref:
+                    ref = _run_prefill_compressed(eng_ref, prompt, 8)
+                self.assertEqual(ref["layer_seq_lens"], [32, 32, 16])
+
+                spec_modes = [
+                    ("ngram", None),
+                    ("tree-speculation", None),
+                    ("draft", str(ckpt)),
+                    ("medusa", str(medusa_dir)),
+                    ("eagle", str(eagle_dir)),
+                ]
+                for dec, draft_id in spec_modes:
+                    with self.subTest(kv=kv_alloc.value, attn=attn.value, kvq=kvq, dec=dec):
+                        spec_cfg = EngineConfig(
+                            model_id=str(ckpt), device="cpu", kv_cache=kv_alloc, attention=attn,
+                            page_size=4, max_cache_pages=128,
+                            decoding=dec, draft_model_id=draft_id, speculative_tokens=3,
+                            compression=CompressionConfig(kv_cache_quantization=kvq, prefill_compression="fastv"),
+                            prefill_sink_tokens=2, prefill_keep_ratio=0.5, fastv_layer=2,
+                        )
+                        with InferenceEngine.from_pretrained(spec_cfg) as eng_spec:
+                            res = _run_prefill_compressed(eng_spec, prompt, 8)
+                            self.assertEqual(res["output"], ref["output"])
+                            self.assertAlmostEqual(res["kv_retained_ratio"], ref["kv_retained_ratio"], places=4)
+                            if eng_spec.pool is not None:
+                                for layer_idx in range(3):
+                                    self.assertEqual(eng_spec.pool.live.get(layer_idx, 0), 0)
+
+    def test_fastv_sliding_window_records_true_kept_positions_single_and_chunked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = _create_qwen2_checkpoint(
+                Path(tmp) / "qwen2_fastv_sw",
+                sliding_window=6,
+                seed=61,
+            )
+            model = Qwen2ForCausalLM.from_pretrained(ckpt)
+            input_ids = torch.arange(4, 20, dtype=torch.long).unsqueeze(0)  # T=16
+
+            # 1. Single-chunk FastV across standard, sdpa, and paged (fp + int8) caches
+            pool_fp = PagePool(page_size=4, capacity=64, int8=False)
+            pool_i8 = PagePool(page_size=4, capacity=64, int8=True)
+            caches_and_kernels = [
+                ("standard", ContiguousKVCache(), standard_attention),
+                ("sdpa", ContiguousKVCache(), sdpa_attention),
+                ("paged-fp", PagedKVCache(pool_fp), paged_attention),
+                ("paged-int8", PagedKVCache(pool_i8), paged_attention),
+            ]
+            logits_ref = None
+            for label, cache, kernel in caches_and_kernels:
+                with self.subTest(mode="single", backend=label):
+                    ctx = PrefillCompressionContext(
+                        strategy=PrefillCompressionStrategy.FASTV,
+                        sink_tokens=2,
+                        window_tokens=2,
+                        keep_ratio=0.4,
+                        prune_after_layer=0,
+                        total_prompt_tokens=16,
+                    )
+                    with torch.no_grad():
+                        out = model(
+                            input_ids,
+                            past_key_values=cache,
+                            use_cache=True,
+                            attention_kernel=kernel,
+                            attention_metadata=ctx,
+                        )
+                    self.assertEqual(cache.get_seq_length(0), 16)
+                    self.assertIsNone(cache.get_prefix_positions(0))
+                    l1_len = cache.get_seq_length(1)
+                    l1_log = cache.get_logical_length(1)
+                    l1_pos = cache.get_prefix_positions(1)
+                    self.assertLess(l1_len, 16)
+                    self.assertEqual(l1_log, 16)
+                    self.assertEqual(len(l1_pos), l1_len)
+                    self.assertEqual(l1_pos[:2], [0, 1])
+                    self.assertEqual(l1_pos[-1], 15)
+
+                    # Decode mask at pos=16 with sliding_window=6 must keep recent tokens (dist < 6) visible
+                    allowed = build_attention_mask(
+                        past_length=l1_len,
+                        key_length=l1_len + 1,
+                        device=torch.device("cpu"),
+                        cache_position=torch.tensor([16]),
+                        sliding_window=6,
+                        logical_past_length=l1_log,
+                        prefix_positions=torch.tensor(l1_pos, dtype=torch.long),
+                    )
+                    visible_prefix = [p for p, ok in zip(l1_pos, allowed[0, :-1].tolist()) if ok]
+                    self.assertIn(15, visible_prefix)
+                    self.assertEqual(visible_prefix, [p for p in l1_pos if (16 - p) < 6])
+
+                    # Execute an actual decode step and check parity across unquantized backends
+                    next_tok = torch.tensor([[7]], dtype=torch.long)
+                    with torch.no_grad():
+                        dec = model(next_tok, past_key_values=cache, use_cache=True, attention_kernel=kernel)
+                    self.assertEqual(cache.get_prefix_positions(1), [*l1_pos, 16])
+                    self.assertEqual(cache.get_logical_length(1), 17)
+                    if label == "standard":
+                        logits_ref = (out.logits[:, -1], dec.logits[:, -1])
+                    elif label != "paged-int8":
+                        self.assertTrue(torch.allclose(out.logits[:, -1], logits_ref[0], atol=1e-5))
+                        self.assertTrue(torch.allclose(dec.logits[:, -1], logits_ref[1], atol=1e-5))
+                    cache.close()
+
+            # 2. Multi-chunk FastV (two chunks of 8 tokens) records global logical positions
+            chunked_cache = ContiguousKVCache()
+            with torch.no_grad():
+                for start in (0, 8):
+                    ctx_c = PrefillCompressionContext(
+                        strategy=PrefillCompressionStrategy.FASTV,
+                        sink_tokens=2,
+                        window_tokens=2,
+                        keep_ratio=0.5,
+                        prune_after_layer=0,
+                        is_first_chunk=(start == 0),
+                        total_prompt_tokens=16,
+                        chunk_start=start,
+                        chunk_end=start + 8,
+                    )
+                    model(
+                        input_ids[:, start:start + 8],
+                        past_key_values=chunked_cache,
+                        use_cache=True,
+                        attention_kernel=sdpa_attention,
+                        attention_metadata=ctx_c,
+                    )
+            c_pos = chunked_cache.get_prefix_positions(1)
+            self.assertEqual(chunked_cache.get_logical_length(1), 16)
+            self.assertEqual(len(c_pos), chunked_cache.get_seq_length(1))
+            self.assertEqual(c_pos[:2], [0, 1])
+            self.assertIn(7, c_pos)
+            self.assertEqual(c_pos[-1], 15)
+            self.assertTrue(all(a < b for a, b in zip(c_pos, c_pos[1:])))
+            chunked_cache.close()
+            self.assertEqual(pool_fp.live.get(0, 0), 0)
+            self.assertEqual(pool_i8.live.get(0, 0), 0)
 
 
 class PrefillWebAndPresetTest(unittest.TestCase):

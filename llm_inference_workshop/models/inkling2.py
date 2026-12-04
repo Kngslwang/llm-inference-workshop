@@ -1036,6 +1036,10 @@ class Inkling2LoopForCausalLM(DecoderModule):
                 consumed.update((q_key, kv_key))
 
         # Dequantize / deinterleave raw expert weights when stored under w13_weight / w2_weight.
+        fp8_dtypes = tuple(
+            dt for dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None))
+            if dt is not None
+        )
         for key in list(raw):
             if key in consumed:
                 continue
@@ -1043,10 +1047,12 @@ class Inkling2LoopForCausalLM(DecoderModule):
                 is_w13 = key.endswith("mlp.experts.w13_weight")
                 stem = key[:-len("w13_weight")] if is_w13 else key[:-len("w2_weight")]
                 w_name = "w13_weight" if is_w13 else "w2_weight"
+                w_short = "w13" if is_w13 else "w2"
                 target_leaf = "gate_up_proj" if is_w13 else "down_proj"
                 scale_k = f"{stem}{w_name}_scale"
                 amax_k = f"{stem}{w_name}_amax"
                 denom_k = f"{stem}{w_name}_outer_scale_denominator"
+                scale2_k = f"{stem}{w_name}_scale_2"
                 if amax_k in raw and scale_k in raw:
                     tensor = dequantize_modelopt_nvfp4(
                         raw[key], raw[scale_k], raw[amax_k], raw.get(denom_k), dtype=target_dtype
@@ -1054,12 +1060,36 @@ class Inkling2LoopForCausalLM(DecoderModule):
                     consumed.update((key, scale_k, amax_k))
                     if denom_k in raw:
                         consumed.add(denom_k)
+                    if scale2_k in raw:
+                        consumed.add(scale2_k)
+                elif scale2_k in raw and scale_k in raw:
+                    tensor = dequantize_modelopt_nvfp4(
+                        raw[key], raw[scale_k], raw[scale2_k], None, dtype=target_dtype
+                    )
+                    consumed.update((key, scale_k, scale2_k))
                 elif scale_k in raw:
+                    expected_cols = self.config.hidden_size if is_w13 else self.config.moe_intermediate_size
+                    if raw[key].size(-1) != expected_cols:
+                        raise ValueError(f"incomplete ModelOpt NVFP4 scales for {stem}{w_name}")
                     tensor = dequantize_modelopt_mxfp8(raw[key], raw[scale_k], dtype=target_dtype)
                     consumed.update((key, scale_k))
                 else:
+                    if raw[key].dtype == torch.uint8 or (fp8_dtypes and raw[key].dtype in fp8_dtypes):
+                        raise ValueError(f"missing expert quantization scales for {key}")
                     tensor = raw[key].to(target_dtype)
                     consumed.add(key)
+                for aux in (
+                    f"{stem}{w_short}_input_scale",
+                    f"{stem}{w_short}_input_scale_inv",
+                    f"{stem}{w_short}_activation_scale",
+                    f"{stem}{w_short}_weight_scale_2",
+                    f"{stem}{w_name}_input_scale",
+                    f"{stem}{w_name}_input_scale_inv",
+                    f"{stem}{w_name}_activation_scale",
+                    f"{stem}{w_name}_scale_2",
+                ):
+                    if aux in raw:
+                        consumed.add(aux)
                 if is_w13:
                     tensor = _deinterleave_gate_up(tensor)
                 mapped_stem = _rename_inkling_key(stem)
@@ -1081,6 +1111,44 @@ class Inkling2LoopForCausalLM(DecoderModule):
                     if target_name == "lm_head.weight":
                         tensor = tensor[: self.config.unpadded_vocab_size].contiguous()
                     converted[target_name] = tensor
+                elif (fp8_dtypes and raw[key].dtype in fp8_dtypes) or raw[key].dtype == torch.uint8:
+                    raise ValueError(f"missing FP8 weight scale for {key}")
+
+        # Consume scoped quantization auxiliary scales alongside existing linear/attention projections.
+        linear_aux = (".activation_scale", ".input_scale", ".input_scale_inv", ".weight_scale_2")
+        kv_aux = (".k_scale", ".v_scale", ".kv_scale")
+        kv_proj_leaves = ("k_proj", "v_proj", "qkv_proj", "kv_proj", "wk_dv", "wv_dv")
+        attn_siblings = (
+            "q_proj.weight", "q_proj.qweight", "qkv_proj.weight", "qkv_proj.qweight",
+            "o_proj.weight", "o_proj.qweight",
+            "wq_du.weight", "wk_dv.weight", "wv_dv.weight", "wo_ud.weight",
+            "q_proj.linear.weight", "o_proj.linear.weight",
+        )
+        for key in list(raw):
+            if key in consumed:
+                continue
+            matched = False
+            for suffix in linear_aux:
+                if key.endswith(suffix):
+                    prefix = key[:-len(suffix)]
+                    if f"{prefix}.weight" in raw or f"{prefix}.qweight" in raw:
+                        consumed.add(key)
+                    matched = True
+                    break
+            if matched:
+                continue
+            for suffix in kv_aux:
+                if key.endswith(suffix):
+                    attn_prefix = key[:-len(suffix)]
+                    has_attn_sibling = any(f"{attn_prefix}.{sib}" in raw for sib in attn_siblings)
+                    has_kv_proj = attn_prefix.rsplit(".", 1)[-1] in kv_proj_leaves and (
+                        f"{attn_prefix}.weight" in raw
+                        or f"{attn_prefix}.qweight" in raw
+                        or f"{attn_prefix}.linear.weight" in raw
+                    )
+                    if has_attn_sibling or has_kv_proj:
+                        consumed.add(key)
+                    break
 
         for key, tensor in raw.items():
             if key in consumed:

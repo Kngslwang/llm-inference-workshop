@@ -119,14 +119,50 @@ def _load_all_raw_tensors(directory: Path) -> dict[str, torch.Tensor]:
     return raw
 
 
+def _consume_aux_scales(raw: dict[str, torch.Tensor], dense: dict[str, torch.Tensor]) -> None:
+    linear_suffixes = (".activation_scale", ".input_scale", ".input_scale_inv", ".weight_scale_2")
+    kv_suffixes = (".k_scale", ".v_scale", ".kv_scale")
+    kv_proj_leaves = ("k_proj", "v_proj", "qkv_proj", "kv_proj")
+    for key in list(raw):
+        matched = False
+        for suffix in linear_suffixes:
+            if key.endswith(suffix):
+                prefix = key[: -len(suffix)]
+                if f"{prefix}.weight" in raw or f"{prefix}.weight" in dense or f"{prefix}.qweight" in raw:
+                    raw.pop(key, None)
+                matched = True
+                break
+        if matched:
+            continue
+        for suffix in kv_suffixes:
+            if key.endswith(suffix):
+                attn_prefix = key[: -len(suffix)]
+                has_attn_sibling = any(
+                    f"{attn_prefix}.{proj}.{w}" in raw or f"{attn_prefix}.{proj}.{w}" in dense
+                    for proj in ("q_proj", "k_proj", "v_proj", "qkv_proj", "o_proj")
+                    for w in ("weight", "qweight")
+                )
+                has_kv_proj = attn_prefix.rsplit(".", 1)[-1] in kv_proj_leaves and (
+                    f"{attn_prefix}.weight" in raw
+                    or f"{attn_prefix}.weight" in dense
+                    or f"{attn_prefix}.qweight" in raw
+                )
+                if has_attn_sibling or has_kv_proj:
+                    raw.pop(key, None)
+                break
+
+
 def _dequantize_checkpoint_tensors(
     raw: dict[str, torch.Tensor],
     quant_config: dict,
     quant_format: str,
     dtype: torch.dtype,
 ) -> dict[str, torch.Tensor]:
-    consumed = set()
-    dense = {}
+    dense: dict[str, torch.Tensor] = {}
+    fp8_dtypes = tuple(
+        dt for dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None))
+        if dt is not None
+    )
 
     if quant_format == "fp8":
         block_size = None
@@ -134,7 +170,7 @@ def _dequantize_checkpoint_tensors(
         if isinstance(wb, (list, tuple)) and len(wb) == 2:
             block_size = (int(wb[0]), int(wb[1]))
         for key in list(raw):
-            if not key.endswith(".weight"):
+            if key not in raw or not key.endswith(".weight"):
                 continue
             prefix = key[: -len(".weight")]
             scale_key = (
@@ -143,80 +179,86 @@ def _dequantize_checkpoint_tensors(
                 else None
             )
             if scale_key is None:
+                if (fp8_dtypes and raw[key].dtype in fp8_dtypes) or raw[key].dtype == torch.uint8:
+                    raise ValueError(f"missing FP8 weight scale for {key}")
                 continue
-            dense[key] = dequantize_fp8_tensor(raw[key], raw[scale_key], dtype, block_size=block_size)
-            consumed.update((key, scale_key))
-            for extra in (f"{prefix}.activation_scale", f"{prefix}.input_scale"):
-                if extra in raw:
-                    consumed.add(extra)
+            weight = raw.pop(key)
+            scale = raw.pop(scale_key)
+            dense[key] = dequantize_fp8_tensor(weight, scale, dtype, block_size=block_size)
 
     elif quant_format == "awq":
         group_size = quant_config["group_size"]
         for key in list(raw):
-            if not key.endswith(".qweight"):
+            if key not in raw or not key.endswith(".qweight"):
                 continue
             prefix = key[: -len(".qweight")]
             z_key, s_key = f"{prefix}.qzeros", f"{prefix}.scales"
             if z_key not in raw or s_key not in raw:
                 raise ValueError(f"incomplete AWQ tensors for {prefix}")
             dense[f"{prefix}.weight"] = dequantize_awq_w4(
-                raw[key], raw[z_key], raw[s_key], group_size=group_size, dtype=dtype
+                raw.pop(key), raw.pop(z_key), raw.pop(s_key), group_size=group_size, dtype=dtype
             )
-            consumed.update((key, z_key, s_key))
 
     elif quant_format == "gptq":
         group_size = quant_config["group_size"]
         zero_offset = 0 if quant_config.get("checkpoint_format") == "gptq_v2" else 1
         for key in list(raw):
-            if not key.endswith(".qweight"):
+            if key not in raw or not key.endswith(".qweight"):
                 continue
             prefix = key[: -len(".qweight")]
             z_key, s_key = f"{prefix}.qzeros", f"{prefix}.scales"
             if z_key not in raw or s_key not in raw:
                 raise ValueError(f"incomplete GPTQ tensors for {prefix}")
             g_key = f"{prefix}.g_idx"
-            g_idx = raw[g_key] if g_key in raw else None
+            g_idx = raw.pop(g_key, None)
             dense[f"{prefix}.weight"] = dequantize_gptq_w4(
-                raw[key], raw[z_key], raw[s_key], g_idx,
+                raw.pop(key), raw.pop(z_key), raw.pop(s_key), g_idx,
                 group_size=group_size, zero_offset=zero_offset, dtype=dtype,
             )
-            consumed.update((key, z_key, s_key))
-            if g_key in raw:
-                consumed.add(g_key)
 
-    elif quant_format in ("modelopt_nvfp4", "modelopt_mxfp8"):
+    elif quant_format == "modelopt_nvfp4":
         for key in list(raw):
-            if not key.endswith(".weight"):
+            if key not in raw or not key.endswith(".weight"):
                 continue
             prefix = key[: -len(".weight")]
             scale_key = f"{prefix}.weight_scale"
             if scale_key not in raw:
+                if raw[key].dtype == torch.uint8:
+                    raise ValueError(f"incomplete ModelOpt NVFP4 scales for {prefix}")
                 continue
             amax_key = f"{prefix}.weight_amax"
             denom_key = f"{prefix}.weight_outer_scale_denominator"
             scale2_key = f"{prefix}.weight_scale_2"
-            if quant_format == "modelopt_nvfp4" and amax_key in raw:
-                dense[key] = dequantize_modelopt_nvfp4(
-                    raw[key], raw[scale_key], raw[amax_key], raw.get(denom_key), dtype=dtype
-                )
-                consumed.update((key, scale_key, amax_key))
-                if denom_key in raw:
-                    consumed.add(denom_key)
-            elif quant_format == "modelopt_nvfp4" and scale2_key in raw:
-                dense[key] = dequantize_modelopt_nvfp4(
-                    raw[key], raw[scale_key], raw[scale2_key], None, dtype=dtype
-                )
-                consumed.update((key, scale_key, scale2_key))
+            if amax_key in raw:
+                outer = raw.pop(amax_key)
+                denom = raw.pop(denom_key, None)
+                raw.pop(scale2_key, None)
+            elif scale2_key in raw:
+                outer = raw.pop(scale2_key)
+                denom = None
             else:
-                dense[key] = dequantize_modelopt_mxfp8(raw[key], raw[scale_key], dtype=dtype)
-                consumed.update((key, scale_key))
-            for extra in (f"{prefix}.input_scale", f"{prefix}.activation_scale"):
-                if extra in raw:
-                    consumed.add(extra)
+                raise ValueError(f"incomplete ModelOpt NVFP4 scales for {prefix}")
+            dense[key] = dequantize_modelopt_nvfp4(
+                raw.pop(key), raw.pop(scale_key), outer, denom, dtype=dtype
+            )
 
-    for key, tensor in raw.items():
-        if key not in consumed:
-            dense[key] = tensor
+    elif quant_format == "modelopt_mxfp8":
+        for key in list(raw):
+            if key not in raw or not key.endswith(".weight"):
+                continue
+            prefix = key[: -len(".weight")]
+            scale_key = f"{prefix}.weight_scale"
+            if scale_key not in raw:
+                if (fp8_dtypes and raw[key].dtype in fp8_dtypes) or raw[key].dtype == torch.uint8:
+                    raise ValueError(f"missing MXFP8 weight scale for {key}")
+                continue
+            dense[key] = dequantize_modelopt_mxfp8(
+                raw.pop(key), raw.pop(scale_key), dtype=dtype
+            )
+
+    _consume_aux_scales(raw, dense)
+    for key in list(raw):
+        dense[key] = raw.pop(key)
     return dense
 
 

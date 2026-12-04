@@ -6,16 +6,18 @@ from pathlib import Path
 from threading import Thread
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
 import torch
 from safetensors.torch import save_file
 
-from tests import create_tiny_qwen3_checkpoint, mlx_available, mps_available
+from tests import create_tiny_qwen3_checkpoint, mps_available
 from llm_inference_workshop.config import EngineConfig
 from llm_inference_workshop.engine.attention import AttentionBackend, QKVProjection
 from llm_inference_workshop.engine.compression import CompressionConfig
 from llm_inference_workshop.engine.compression.formats import (
+    dequantize_awq_w4,
     float_to_e4m3fn_u8,
     pack_awq_w4,
     pack_gptq_w4,
@@ -23,15 +25,30 @@ from llm_inference_workshop.engine.compression.formats import (
     pack_modelopt_nvfp4,
     validate_quantization_config,
 )
+from llm_inference_workshop.engine.compression.kv import (
+    QuantizedKVCache,
+    dequantize as kv_dequantize,
+    quantize as kv_quantize,
+)
 from llm_inference_workshop.engine.compression.weights import (
     FP8Embedding,
     FP8Linear,
+    FP8WeightRows,
     Int4Embedding,
     Int4Linear,
+    Int4WeightRows,
+    Int8Embedding,
+    Int8Linear,
+    WeightRows,
+    dequantize_int4,
+    quantize_int4,
     quantize_model,
 )
+from llm_inference_workshop.engine.decoding.greedy import load_model
+from llm_inference_workshop.engine.kv_cache.paged import PagePool, PagedKVCache
 from llm_inference_workshop.engine.parallelism.runtime import MLX_DEVICE
 from llm_inference_workshop.engine.runner import InferenceEngine
+from llm_inference_workshop.models.checkpoint import _dequantize_checkpoint_tensors
 from llm_inference_workshop.models.config import ModelConfig
 from llm_inference_workshop.models.qwen3 import Qwen3ForCausalLM
 from llm_inference_workshop.web.__main__ import WebServer
@@ -269,6 +286,358 @@ class PreQuantizedCheckpointLoaderTest(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=5)
                 service.close()
+
+
+class QuantizationDefectsAndOptimizationsRegressionTest(unittest.TestCase):
+    def test_validate_quantization_config_rejects_awq_gemv_and_ct_kv_cache_scheme(self):
+        with self.assertRaisesRegex(ValueError, "unsupported AWQ"):
+            validate_quantization_config({"quant_method": "awq", "bits": 4, "group_size": 128, "version": "gemv"})
+        with self.assertRaisesRegex(ValueError, "kv_cache_scheme"):
+            validate_quantization_config({
+                "quant_method": "compressed-tensors",
+                "config_groups": {"g0": {"weights": {"num_bits": 8, "type": "float"}}},
+                "kv_cache_scheme": {"num_bits": 8, "type": "float"},
+            })
+        self.assertEqual(
+            validate_quantization_config({
+                "quant_method": "compressed-tensors",
+                "config_groups": {"g0": {"weights": {"num_bits": 8, "type": "FLOAT"}}},
+                "kv_cache_scheme": None,
+            }),
+            "fp8",
+        )
+        with self.assertRaises(ValueError):
+            dequantize_awq_w4(
+                torch.zeros((16, 2), dtype=torch.int32),
+                torch.zeros((2, 2), dtype=torch.int32),
+                torch.ones((1, 16), dtype=torch.float32),
+                group_size=16,
+            )
+
+    def test_aux_scale_consumption_orphan_rejection_and_nvfp4_missing_scale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, q_dir = PreQuantizedCheckpointLoaderTest()._build_quantized_qwen3_variant(
+                Path(tmp) / "fp8", {"quant_method": "fp8"}, "fp8_row"
+            )
+            from safetensors.torch import load_file
+
+            raw = load_file(str(q_dir / "model.safetensors"))
+            # Add scoped aux scales for quantized linear, unquantized linear, and attention module.
+            raw["model.layers.0.self_attn.q_proj.input_scale_inv"] = torch.tensor(1.0)
+            raw["model.layers.0.self_attn.q_proj.weight_scale_2"] = torch.tensor(1.0)
+            raw["model.layers.0.self_attn.k_scale"] = torch.tensor(1.0)
+            raw["model.layers.0.self_attn.v_scale"] = torch.tensor(1.0)
+            raw["model.layers.0.self_attn.kv_scale"] = torch.tensor(1.0)
+            raw["lm_head.input_scale"] = torch.tensor(1.0)
+            save_file(raw, str(q_dir / "model.safetensors"))
+            loaded = Qwen3ForCausalLM.from_pretrained(q_dir)
+            self.assertIsNotNone(loaded)
+
+            # Truly orphan scale keys must still fail explicitly.
+            raw_orphan = load_file(str(q_dir / "model.safetensors"))
+            raw_orphan["model.layers.0.nonexistent_proj.input_scale_inv"] = torch.tensor(1.0)
+            save_file(raw_orphan, str(q_dir / "model.safetensors"))
+            with self.assertRaisesRegex(ValueError, "unexpected checkpoint weight"):
+                Qwen3ForCausalLM.from_pretrained(q_dir)
+
+        # FP8 tensor missing weight_scale / weight_scale_inv must fail explicitly.
+        with self.assertRaisesRegex(ValueError, "missing FP8 weight scale"):
+            _dequantize_checkpoint_tensors(
+                {"model.layers.0.mlp.gate_proj.weight": float_to_e4m3fn_u8(torch.ones(16, 16)).view(torch.float8_e4m3fn)},
+                {"quant_method": "fp8"},
+                "fp8",
+                torch.float32,
+            )
+
+        # NVFP4 missing weight_amax and weight_scale_2 must NOT fall back to MXFP8.
+        with self.assertRaisesRegex(ValueError, "incomplete ModelOpt NVFP4 scales"):
+            _dequantize_checkpoint_tensors(
+                {
+                    "model.layers.0.mlp.gate_proj.weight": torch.zeros((16, 8), dtype=torch.uint8),
+                    "model.layers.0.mlp.gate_proj.weight_scale": torch.zeros((16, 1), dtype=torch.uint8),
+                },
+                {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+                "modelopt_nvfp4",
+                torch.bfloat16,
+            )
+
+        # NVFP4 with weight_scale_2 (and no weight_amax) must succeed.
+        q_nv, bs_nv, amax_nv, denom_nv = pack_modelopt_nvfp4(torch.randn(16, 32))
+        out_nv = _dequantize_checkpoint_tensors(
+            {
+                "w.weight": q_nv,
+                "w.weight_scale": bs_nv.view(torch.float8_e4m3fn),
+                "w.weight_scale_2": amax_nv / denom_nv,
+            },
+            {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+            "modelopt_nvfp4",
+            torch.bfloat16,
+        )
+        self.assertEqual(out_nv["w.weight"].dtype, torch.bfloat16)
+        self.assertEqual(out_nv["w.weight"].shape, (16, 32))
+
+    def test_load_model_guardrails_config_validation_and_proposer_dtype_probe(self):
+        with self.assertRaisesRegex(ValueError, "int8"):
+            EngineConfig(compression=CompressionConfig(kv_cache_quantization="fp8"))
+        with self.assertRaisesRegex(ValueError, "compression supports"):
+            EngineConfig(compression=CompressionConfig(weight_quantization="int2"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = create_tiny_qwen3_checkpoint(
+                Path(tmp) / "qwen3_guard",
+                torch_dtype="float32",
+                hidden_size=64,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                seed=11,
+            )
+            mcfg = ModelConfig.from_directory(ckpt)
+            for bad_kwargs in (
+                {"mlp": "packed"},
+                {"parallelism": "tensor"},
+                {"qkv_projection": "tensor_parallel"},
+            ):
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    load_model(
+                        ckpt, mcfg, torch.device("cpu"),
+                        EngineConfig(model_id=str(ckpt), device="cpu", compression=CompressionConfig(weight_quantization="int8"), **bad_kwargs),
+                    )
+            inkling_cfg = ModelConfig(
+                model_type="inkling2_loop_text",
+                vocab_size=64,
+                unpadded_vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                n_routed_experts=2,
+                num_experts_per_tok=1,
+                moe_intermediate_size=16,
+            )
+            with self.assertRaisesRegex(ValueError, "Inkling-2-Loop"):
+                load_model(
+                    ckpt, inkling_cfg, torch.device("cpu"),
+                    EngineConfig(model_id=str(ckpt), device="cpu", compression=CompressionConfig(weight_quantization="int8")),
+                )
+
+            # _probe_model_dtype must inspect quantized embeddings rather than falling back to float32.
+            model_bf16 = Qwen3ForCausalLM.from_pretrained(ckpt, torch_dtype=torch.bfloat16)
+            quantize_model(model_bf16, mode="int4")
+            for p in model_bf16.parameters():
+                p.data = p.data.float()
+            self.assertEqual(InferenceEngine._probe_model_dtype(model_bf16, torch.device("cpu")), torch.bfloat16)
+
+    def test_nf4_int4_accuracy_dtype_native_outputs_and_paged_int8_single_dequant(self):
+        torch.manual_seed(0)
+        raw_w = torch.randn(64, 130, dtype=torch.float32)
+        packed, scales, in_f, gs = quantize_int4(raw_w, group_size=128)
+        self.assertEqual((in_f, gs), (130, 2))
+        rec = dequantize_int4(packed, scales, in_f, gs, torch.float32)
+        self.assertGreater(torch.nn.functional.cosine_similarity(raw_w.flatten(), rec.flatten(), dim=0).item(), 0.98)
+
+        rows_default = Int4WeightRows(torch.randn(32, 128, dtype=torch.bfloat16))
+        self.assertEqual(rows_default.group_size, 64)
+        self.assertEqual(rows_default.values.dtype, torch.uint8)
+        self.assertEqual(rows_default.scales.dtype, torch.bfloat16)
+
+        devices = [torch.device("cpu")]
+        if mps_available():
+            devices.append(torch.device("mps"))
+        for dev in devices:
+            dtypes = (torch.float32, torch.bfloat16, torch.float16)
+            for dt in dtypes:
+                lin = torch.nn.Linear(128, 64, bias=True, device=dev, dtype=dt)
+                emb = torch.nn.Embedding(32, 128, device=dev, dtype=dt)
+                x = torch.randn(2, 5, 128, device=dev, dtype=dt)
+                ids = torch.tensor([[1, 3, 7]], device=dev)
+                for mode, l_cls, e_cls in (
+                    ("int8", Int8Linear, Int8Embedding),
+                    ("int4", Int4Linear, Int4Embedding),
+                    ("fp8", FP8Linear, FP8Embedding),
+                ):
+                    lin_c = torch.nn.Linear(128, 64, bias=True, device=dev, dtype=dt)
+                    lin_c.load_state_dict(lin.state_dict())
+                    emb_c = torch.nn.Embedding(32, 128, device=dev, dtype=dt)
+                    emb_c.load_state_dict(emb.state_dict())
+                    seq = torch.nn.Sequential(emb_c, lin_c)
+                    quantize_model(seq, mode=mode)
+                    self.assertIsInstance(seq[0], e_cls)
+                    self.assertIsInstance(seq[1], l_cls)
+                    out_l = seq[1](x)
+                    out_e = seq[0](ids)
+                    self.assertEqual(out_l.dtype, dt)
+                    self.assertEqual(out_e.dtype, dt)
+                    self.assertTrue(out_l.isfinite().all().item(), msg=f"{dev}/{dt}/{mode}")
+                    self.assertTrue(out_e.isfinite().all().item(), msg=f"{dev}/{dt}/{mode}")
+
+        # KV quantize/dequantize dtype-native + PagedKVCache single-shot dequantize across multiple pages
+        k_bf16 = torch.randn(1, 2, 10, 16, dtype=torch.bfloat16)
+        kq, ks = kv_quantize(k_bf16)
+        self.assertEqual(ks.dtype, torch.bfloat16)
+        self.assertEqual(kv_dequantize(kq, ks, torch.bfloat16).dtype, torch.bfloat16)
+        _, ks_f16 = kv_quantize(k_bf16.half())
+        self.assertEqual(ks_f16.dtype, torch.float32)
+
+        pool = PagePool(page_size=4, capacity=16, int8=True)
+        paged = PagedKVCache(pool)
+        k1 = torch.randn(1, 2, 10, 16, dtype=torch.bfloat16)
+        v1 = torch.randn(1, 2, 10, 16, dtype=torch.bfloat16)
+        paged.append(k1[:, :, :7], v1[:, :, :7], layer_idx=0)
+        expected_k = torch.cat([k for k, _ in paged.blocks(0, torch.bfloat16)], dim=-2)
+        with patch("llm_inference_workshop.engine.kv_cache.paged.dequantize", wraps=kv_dequantize) as dq_spy:
+            out_k, out_v = paged.update(k1[:, :, 7:], v1[:, :, 7:], layer_idx=0)
+            self.assertEqual(dq_spy.call_count, 2)
+            got_keys = paged.get_keys(0, dtype=torch.bfloat16)
+            self.assertEqual(dq_spy.call_count, 3)
+        ref_k = torch.cat([k for k, _ in paged.blocks(0, torch.bfloat16)], dim=-2)
+        ref_v = torch.cat([v for _, v in paged.blocks(0, torch.bfloat16)], dim=-2)
+        self.assertTrue(torch.equal(out_k, ref_k))
+        self.assertTrue(torch.equal(out_v, ref_v))
+        self.assertTrue(torch.equal(got_keys, ref_k))
+        self.assertEqual(expected_k.size(-2), 7)
+        paged.close()
+
+    def test_iteration2_edge_cases_uint8_scales_1d_zero_token_and_paged_empty_update(self):
+        # Challenge 1: uint8-packed FP8 / MXFP8 weights missing weight_scale must raise ValueError.
+        with self.assertRaisesRegex(ValueError, "missing FP8 weight scale"):
+            _dequantize_checkpoint_tensors(
+                {"model.layers.0.mlp.gate_proj.weight": float_to_e4m3fn_u8(torch.ones(16, 16))},
+                {"quant_method": "fp8"},
+                "fp8",
+                torch.bfloat16,
+            )
+        mxfp8_q, _ = pack_modelopt_mxfp8(torch.randn(16, 32))
+        with self.assertRaisesRegex(ValueError, "missing MXFP8 weight scale"):
+            _dequantize_checkpoint_tensors(
+                {"model.layers.0.mlp.gate_proj.weight": mxfp8_q},
+                {"quant_method": "modelopt", "quant_algo": "MXFP8"},
+                "modelopt_mxfp8",
+                torch.bfloat16,
+            )
+
+        # Challenge 2: 1-D (K,) and 0-token (0, K) inputs preserve expected shape & dtype across modes.
+        devices = [torch.device("cpu")]
+        if mps_available():
+            devices.append(torch.device("mps"))
+        for dev in devices:
+            for dt in (torch.float32, torch.bfloat16, torch.float16):
+                base_lin = torch.nn.Linear(128, 64, bias=True, device=dev, dtype=dt)
+                x_1d = torch.randn(128, device=dev, dtype=dt)
+                x_0 = torch.empty((0, 128), device=dev, dtype=dt)
+                for rows_cls, lin_cls in (
+                    (WeightRows, Int8Linear),
+                    (Int4WeightRows, Int4Linear),
+                    (FP8WeightRows, FP8Linear),
+                ):
+                    q_lin = lin_cls(base_lin, rows_cls(base_lin.weight))
+                    y_1d = q_lin(x_1d)
+                    y_0 = q_lin(x_0)
+                    self.assertEqual(y_1d.shape, (64,), msg=f"{dev}/{dt}/{lin_cls.__name__}")
+                    self.assertEqual(y_1d.dtype, dt, msg=f"{dev}/{dt}/{lin_cls.__name__}")
+                    self.assertTrue(y_1d.isfinite().all().item(), msg=f"{dev}/{dt}/{lin_cls.__name__}")
+                    self.assertEqual(y_0.shape, (0, 64), msg=f"{dev}/{dt}/{lin_cls.__name__}")
+                    self.assertEqual(y_0.dtype, dt, msg=f"{dev}/{dt}/{lin_cls.__name__}")
+
+            # Reviewer Finding 3: mixed-dtype bias on Int4Linear keeps hidden.dtype instead of promoting.
+            bf16_lin = torch.nn.Linear(128, 64, bias=True, device=dev, dtype=torch.bfloat16)
+            int4_lin = Int4Linear(bf16_lin, Int4WeightRows(bf16_lin.weight))
+            int4_lin.bias = int4_lin.bias.float()
+            y_mixed = int4_lin(torch.randn(2, 128, device=dev, dtype=torch.bfloat16))
+            self.assertEqual(y_mixed.dtype, torch.bfloat16)
+
+        # Challenge 3: QuantizedKVCache and PagedKVCache(int8=True/False).update(seq_len=0) handle empty and populated caches cleanly.
+        for cache in (
+            QuantizedKVCache(),
+            PagedKVCache(PagePool(page_size=4, capacity=16, int8=True)),
+            PagedKVCache(PagePool(page_size=4, capacity=16, int8=False)),
+        ):
+            empty_k = torch.empty((1, 2, 0, 16), dtype=torch.bfloat16)
+            empty_v = torch.empty((1, 2, 0, 16), dtype=torch.bfloat16)
+            out_k, out_v = cache.update(empty_k, empty_v, layer_idx=0)
+            self.assertEqual(out_k.shape, (1, 2, 0, 16))
+            self.assertEqual(out_v.shape, (1, 2, 0, 16))
+            self.assertEqual(out_k.dtype, torch.bfloat16)
+            self.assertEqual(cache.get_seq_length(0), 0)
+
+            k_pop = torch.randn((1, 2, 3, 16), dtype=torch.bfloat16)
+            v_pop = torch.randn((1, 2, 3, 16), dtype=torch.bfloat16)
+            cache.update(k_pop, v_pop, layer_idx=0)
+            out_k2, out_v2 = cache.update(empty_k, empty_v, layer_idx=0)
+            self.assertEqual(out_k2.shape, (1, 2, 3, 16))
+            self.assertEqual(out_v2.shape, (1, 2, 3, 16))
+            cache.close()
+
+        # Reviewer Finding 2: reject bool group_size and AWQ mismatched scales columns with ValueError.
+        for method in ("awq", "gptq"):
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                validate_quantization_config({"quant_method": method, "bits": 4, "group_size": True})
+        with self.assertRaisesRegex(ValueError, "scales columns"):
+            dequantize_awq_w4(
+                torch.zeros((16, 2), dtype=torch.int32),
+                torch.zeros((1, 2), dtype=torch.int32),
+                torch.ones((1, 8), dtype=torch.float32),
+                group_size=16,
+            )
+
+    def test_projection_scoped_kv_aux_scales_and_non_kv_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ct_cfg = {
+                "quant_method": "compressed-tensors",
+                "kv_cache_scheme": None,
+                "config_groups": {"group_0": {"weights": {"num_bits": 8, "type": "float"}}},
+            }
+            _, q_dir = PreQuantizedCheckpointLoaderTest()._build_quantized_qwen3_variant(
+                Path(tmp) / "ct_kv_aux", ct_cfg, "compressed_tensors_fp8"
+            )
+            from safetensors.torch import load_file
+
+            raw = load_file(str(q_dir / "model.safetensors"))
+            for key in list(raw):
+                if key.endswith(".weight") and (".self_attn." in key or ".mlp." in key):
+                    prefix = key[: -len(".weight")]
+                    raw[f"{prefix}.input_scale_inv"] = torch.tensor(1.0)
+                    if key.endswith(("k_proj.weight", "v_proj.weight")):
+                        raw[f"{prefix}.k_scale"] = torch.tensor(1.0)
+                        raw[f"{prefix}.v_scale"] = torch.tensor(1.0)
+                        raw[f"{prefix}.kv_scale"] = torch.tensor(1.0)
+            save_file(raw, str(q_dir / "model.safetensors"))
+
+            loaded_sep = Qwen3ForCausalLM.from_pretrained(q_dir, qkv_projection=QKVProjection.SEPARATE)
+            loaded_packed = Qwen3ForCausalLM.from_pretrained(q_dir, qkv_projection=QKVProjection.PACKED)
+            self.assertIsNotNone(loaded_sep)
+            self.assertIsNotNone(loaded_packed)
+
+            # qkv_proj-scoped KV aux scales must also be consumed when qkv_proj.weight exists.
+            qkv_dense = _dequantize_checkpoint_tensors(
+                {
+                    "model.layers.0.self_attn.qkv_proj.weight": torch.ones((16, 16), dtype=torch.float32),
+                    "model.layers.0.self_attn.qkv_proj.k_scale": torch.tensor(1.0),
+                    "model.layers.0.self_attn.qkv_proj.v_scale": torch.tensor(1.0),
+                    "model.layers.0.self_attn.qkv_proj.kv_scale": torch.tensor(1.0),
+                },
+                ct_cfg,
+                "fp8",
+                torch.float32,
+            )
+            self.assertEqual(set(qkv_dense), {"model.layers.0.self_attn.qkv_proj.weight"})
+
+            # Truly orphan or non-KV projection scale keys must still fail explicitly.
+            for bad_key in (
+                "model.layers.0.nonexistent_proj.k_scale",
+                "model.layers.0.mlp.gate_proj.k_scale",
+            ):
+                bad_raw = load_file(str(q_dir / "model.safetensors"))
+                bad_raw[bad_key] = torch.tensor(1.0)
+                bad_dir = Path(tmp) / bad_key.replace(".", "_")
+                bad_dir.mkdir(parents=True, exist_ok=True)
+                (bad_dir / "config.json").write_text((q_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+                save_file(bad_raw, str(bad_dir / "model.safetensors"))
+                with self.assertRaisesRegex(ValueError, "unexpected checkpoint weight"):
+                    Qwen3ForCausalLM.from_pretrained(bad_dir)
 
 
 if __name__ == "__main__":
