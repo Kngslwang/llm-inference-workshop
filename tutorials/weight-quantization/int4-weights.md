@@ -45,9 +45,9 @@ python -m llm_inference_workshop.web --config configs/qwen3-mps.xml
 
 ## Constraints and Trade-offs
 
-- On an Apple M4 Max with Qwen3-0.6B, the earlier uniform INT4 and optimized NF4 configurations generated 4.73 and 15.98 tokens/s, respectively,
+- On an Apple M4 Max (32-core GPU, 410 GB/s) with Qwen3-0.6B, uniform INT4 generated 4.73 tokens/s and optimized NF4 generated 15.98 tokens/s
   with 28 input and 32 output tokens. Static NF4 weights occupied 302.07 MiB.
   Prefill logit cosine against the same-device dense BF16 reference rose from 0.819 to 0.948.
-  The revisions used different RoPE and warm-up settings. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+  The revisions used different RoPE and warm-up settings. This `batch=1` eager PyTorch MPS path uses `mlp=separate` with no fused Metal GEMV kernel (~1% of 410 GB/s effective weight bandwidth); compare against the dense MPS (`121.86 tok/s`) and MLX (`228.95 tok/s`) baselines in the measurements table. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 - Runtime weight quantization requires unsharded PyTorch layers, `mlp=separate`, and attention outside CUDA graph replay.
 - The PyTorch checkpoint loader supports AWQ GEMM, GPTQ, and ModelOpt NVFP4 as separate disk formats. Loading a supported checkpoint reconstructs floating-point weights. Apply runtime NF4 explicitly if you also want compressed in-memory storage. [Checkpoint loading](original-precision.md)

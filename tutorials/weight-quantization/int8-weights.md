@@ -48,7 +48,7 @@ python -m llm_inference_workshop.web --config configs/qwen3-mps.xml
 
 ## Constraints and Trade-offs
 
-- Qwen3-0.6B on an Apple M4 Max improved from 8.51 to 57.11 tokens/s across the tuned revisions,
-  with a 28-token prompt and 32 generated tokens. The optimized weights occupied 569.45 MiB and the prefill cosine against dense BF16 was 0.99909. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+- Qwen3-0.6B on an Apple M4 Max (32-core GPU, 410 GB/s) improved from 8.51 to 57.11 tokens/s across the tuned revisions,
+  with a 28-token prompt and 32 generated tokens. The optimized weights occupied 569.45 MiB and the prefill cosine against dense BF16 was 0.99909. This `batch=1` eager PyTorch MPS run uses `mlp=separate` with no fused Metal GEMV kernel (~8% of 410 GB/s effective weight bandwidth); compare against the dense MPS (`121.86 tok/s`) and MLX (`228.95 tok/s`) baselines in the measurements table. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 - Use PyTorch, unsharded layers and a separate gate/up MLP. Select eager attention for CUDA weight compression.
 - CUDA INT8 has local dispatch and numerical coverage. A physical NVIDIA run is still needed to measure kernel throughput. [CUDA parity tests](https://github.com/Kngslwang/llm-inference-workshop/blob/main/tests/test_cuda_optimization_and_parity.py)

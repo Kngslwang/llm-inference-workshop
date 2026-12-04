@@ -47,7 +47,7 @@ model evaluates shared prefixes once and accepts the deepest matching path.
 - `llm_inference_workshop/engine/runner.py` caps `max_nodes` safely against both
   context limits and `PagedKVCache` free page slack inside `_speculative_decode_step`.
 
-A draft model with a compatible batch forward scores one frontier of the tree at a time. For sliding-window attention after KV eviction, the ancestor mask uses logical token distance. The Apple MPS draft-frontier A/B run improved from 11.76 to 16.44 tokens/s for the measured workload. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+A draft model with a compatible batch forward scores one frontier of the tree at a time. For sliding-window attention after KV eviction, the ancestor mask uses logical token distance. On an Apple M4 Max (32-core GPU, 410 GB/s), the `batch=1` eager PyTorch MPS draft-frontier A/B run improved from 11.76 to 16.44 tokens/s, separate from the dense BF16 baselines (`121.86 tok/s` MPS, `228.95 tok/s` MLX). [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 
 ## Try It in the Workshop
 

@@ -40,7 +40,7 @@ Prefix match  ──► accept d_1..d_a + bonus target_pred[a], truncate KV clea
 - `InferenceEngine.cancel()` and `close()` release per-request draft caches via
   `proposer.clear_request()` and `proposer.close()`.
 
-Independent draft decoders use SDPA when supported, including with standard target attention. A self-draft can retain the target's standard kernel. On an Apple M4 Max, the shared-weight self-draft A/B run took 1,069.8 ms before and 573.6 ms after the optimization for 32 tokens. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+Independent draft decoders use SDPA when supported, including with standard target attention. A self-draft can retain the target's standard kernel. On an Apple M4 Max (32-core GPU, 410 GB/s), the `batch=1` eager PyTorch MPS self-draft A/B run took 1,069.8 ms before and 573.6 ms after the optimization for 32 tokens, separate from the dense BF16 baselines (`121.86 tok/s` MPS, `228.95 tok/s` MLX). [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 
 ## Try It in the Workshop
 

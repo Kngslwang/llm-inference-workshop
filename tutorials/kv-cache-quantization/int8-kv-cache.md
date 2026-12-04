@@ -41,7 +41,7 @@ K, V [B, H_kv, T, D] (bf16 / fp16 / fp32)
 - `llm_inference_workshop/engine/attention/online.py`: `paged_attention()` gathers one short KV sequence for SDPA or gathers bounded ranges for `OnlineSoftmax`.
 - `llm_inference_workshop/engine/runner.py`: `InferenceEngine.__init__()` sets `int8 = options.compression.kv_cache_quantization == "int8"`, passing `int8=int8` to `PagePool` when paged and choosing `QuantizedKVCache` when contiguous.
 
-The dequantizer multiplies in the requested activation dtype. With paged attention, each gathered range expands its KV bytes together. In a short-context MPS comparison on Qwen3-0.6B, paged INT8 KV TPOT improved from 170.36 to 36.71 ms. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+The dequantizer multiplies in the requested activation dtype. With paged attention, each gathered range expands its KV bytes together. In a `batch=1` eager PyTorch MPS comparison on an Apple M4 Max (32-core GPU, 410 GB/s) with Qwen3-0.6B, paged INT8 KV TPOT improved from 170.36 to 36.71 ms; this eager reference path has no custom Metal kernel and sits separate from the dense BF16 baselines (`121.86 tok/s` MPS, `228.95 tok/s` MLX). [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 
 ## Try It in the Workshop
 

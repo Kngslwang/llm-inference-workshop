@@ -94,31 +94,26 @@ The PyTorch backend covers Qwen2/2.5, Qwen3 and Qwen3 MoE, Llama 3, Mistral, Gem
 
 ## Measurements
 
-### Qwen3-0.6B on Apple Silicon
+### Dense baselines (`Qwen/Qwen3-0.6B`)
 
-These measurements use the real `Qwen/Qwen3-0.6B` checkpoint on an Apple M4 Max with PyTorch 2.9.1. Each row gives a before-and-after comparison for the named workload.
+Unquantized `Qwen/Qwen3-0.6B` presets (~1.19 GB / 1,136.88 MiB in BF16) set the baseline throughput on each backend. Batch-1 decoding is memory-bandwidth bound on Apple Silicon, and batching amortizes each weight read across sequences. Batched `Output tok/s` values below are aggregate throughput across the batch.
 
-| Change | Workload and metric | Before → After |
-| --- | --- | ---: |
-| INT8 weight scaling | MPS, 28 prompt tokens and 32 generated tokens, end-to-end throughput | 8.51 → 57.11 tok/s |
-| NF4 weights with groups of 64 | Same MPS workload, end-to-end throughput | 4.73 → 15.98 tok/s |
-| FP8 lookup and scaling | Same MPS workload, end-to-end throughput | 5.54 → 12.80 tok/s |
-| Indexed n-gram lookup | 4,096-token history, proposer time | 0.5829 → 0.0089 ms/call |
-| Shared weights and in-place draft cache | MPS, self-draft A/B, time to generate 32 tokens | 1,069.8 → 573.6 ms |
-| Chunked SnapKV | MPS, 256 prompt tokens, 64-token chunks and 128-token window, prefill time | 508.36 → 111.77 ms |
-| Paged attention | MPS, 256 prompt tokens, 16-token pages, original KV precision, TPOT | 175.15 → 19.97 ms |
-| Paged attention with INT8 KV | Same MPS workload, INT8 KV, TPOT | 170.36 → 36.71 ms |
+#### Apple M4 Max (32-core GPU, 410 GB/s unified memory)
 
-The weight comparisons use each revision's tuned settings. Earlier runs used standard RoPE and one warm-up, while the optimized MPS runs used cached RoPE and three warm-ups. With NF4, prefill logit cosine similarity against same-device dense BF16 rose from 0.819 to 0.948. SnapKV retained 51.56% of the prompt KV after the budget fix, up from 26.56%, and used 25% fewer backing-buffer bytes in that run. The short-context paged attention test matched SDPA token IDs.
+Runs used `The capital of France is` with the batch sizes and output budgets below. Compare presets on your machine with matching `--output-tokens`. `Effective weight BW` is algorithmic `static_weight_GB × Output tok/s` at batch 1 (excluding KV reads); batch 2 / 4 reuse each weight read across sequences, and CPU cores do not saturate the full GPU memory fabric.
 
-### CUDA verification
+| Preset / Backend | Precision | Batch Size | Out Tokens | TTFT | TPOT | Output tok/s | Effective weight BW (of 410 GB/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 1 | 64 | 8.04 ms | 4.31 ms | **228.95** | ~273 GB/s (~66%) |
+| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 2 / 4 | 64 | 12.45 / 15.36 ms | — | **426.98 / 794.23** | — |
+| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 1 | 64 | 9.32 ms | 8.19 ms | 121.86 | ~145 GB/s (~35%) |
+| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 2 / 4 | 64 | 17.37 / 22.47 ms | — | 195.42 / 377.34 | — |
+| MPS (`standard`, `qkv=packed`) | `bf16` | 1 | 32 | 19.27 ms | 17.92 ms | 55.65 | ~66 GB/s (~16%) |
+| CPU (`sdpa`, `qkv=packed`) | `fp32` | 1 | 32 | 65.27 ms | 24.78 ms | 38.39 | — |
 
-The current CUDA changes cover input guards, quantized matrix multiplication dispatch, fused RMSNorm selection, and graph validation. The verification uses static checks, CUDA FakeTensor dispatch and shape checks, and CPU numerical comparisons. Measurements above are Apple Silicon results. Current NVIDIA kernel execution, compilation, and graph replay still need a physical-device run. [CUDA parity tests](tests/test_cuda_optimization_and_parity.py)
+#### NVIDIA RTX 6000 Ada (earlier CUDA graph baseline)
 
-<details>
-<summary>Earlier NVIDIA RTX 6000 Ada baseline</summary>
-
-This hardware run predates the changes above. It used PyTorch 2.8, BF16, two prompts of 5 and 19 tokens, 32 outputs per prompt, five warm-ups, and 30 timed batches.
+This hardware run predates the quantization, prefill, and speculative changes below. It used PyTorch 2.8, BF16, two prompts of 5 and 19 tokens (`batch=2`), 32 outputs per prompt, five warm-ups, and 30 timed batches. `Output tok/s` is aggregate across both prompts.
 
 | Milestone Configuration | TTFT P50 | TPOT P50 | Output tok/s |
 | --- | ---: | ---: | ---: |
@@ -129,23 +124,28 @@ This hardware run predates the changes above. It used PyTorch 2.8, BF16, two pro
 | Batched KV + `flash-graph` replay | 14.56 ms | 3.75 ms | 487.09 |
 | Compiled RMSNorm/RoPE + fused residual + packed SwiGLU | 15.94 ms | 2.18 ms | **761.21** |
 
-</details>
+### PyTorch eager ablations (`batch=1` on Apple M4 Max)
 
-<details>
-<summary>Earlier CPU, MPS, and MLX preset measurements</summary>
+These runs compare before-and-after code changes on the same Apple M4 Max (32-core GPU, 410 GB/s) with `Qwen/Qwen3-0.6B` and PyTorch 2.9.1. Runtime weight quantization uses eager PyTorch with `mlp=separate` and no custom fused Metal GEMV kernel, prioritizing lower memory footprint and readable reference code. Paged attention on MPS uses an eager reference path as well.
 
-These M4 Max measurements used the prompt `The capital of France is` and the batch sizes and output budgets shown below. For a direct comparison on your machine, run each preset with the same `--output-tokens` setting.
+On the 28-prompt, 32-output end-to-end workload, dense BF16 on MPS reached `86.37 tok/s` (~103 GB/s, ~25% of 410 GB/s). The eager runtime quantized paths stream ~8% of 410 GB/s for INT8 (`57.11 tok/s`, ~34 GB/s), ~1% for NF4 (`15.98 tok/s`, ~5 GB/s), and ~2% for FP8 (`12.80 tok/s`, ~8 GB/s). macOS `IOAccelerator` telemetry on a 28-token chat prompt shows why: native MLX holds ~96% GPU activity (~53% effective weight BW end-to-end), dense MPS averages ~58% GPU activity because of eager Python dispatch gaps, INT8 averages ~59%, and NF4 and FP8 average ~89% GPU activity while spending cycles on unfused lookup and temporary unpack tensors.
 
-| Preset / Backend | Precision | Batch Size | Out Tokens | TTFT | TPOT | Output tok/s |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| CPU (`sdpa`, `qkv=packed`) | `fp32` | 1 | 32 | 65.27 ms | 24.78 ms | 38.39 |
-| MPS (`standard`, `qkv=packed`) | `bf16` | 1 | 32 | 19.27 ms | 17.92 ms | 55.65 |
-| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 1 | 64 | 9.32 ms | 8.19 ms | 121.86 |
-| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 2 / 4 | 64 | 17.37 / 22.47 ms | — | 195.42 / 377.34 |
-| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 1 | 64 | 8.04 ms | 4.31 ms | **228.95** |
-| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 2 / 4 | 64 | 12.45 / 15.36 ms | — | **426.98 / 794.23** |
+| Change | Workload and metric (`batch=1`) | Before → After |
+| --- | --- | ---: |
+| INT8 weight scaling | MPS, 28 prompt tokens and 32 generated tokens, end-to-end throughput | 8.51 → 57.11 tok/s |
+| Uniform INT4 → NF4 (groups of 64) | Same MPS workload, end-to-end throughput | 4.73 → 15.98 tok/s |
+| FP8 lookup and scaling | Same MPS workload, end-to-end throughput | 5.54 → 12.80 tok/s |
+| Indexed n-gram lookup | CPU, 4,096-token history, proposer time | 0.5829 → 0.0089 ms/call |
+| Shared weights and in-place draft cache | MPS, self-draft A/B, time to generate 32 tokens | 1,069.8 → 573.6 ms |
+| Chunked SnapKV | MPS, 256 prompt tokens, 64-token chunks and 128-token window, prefill time | 508.36 → 111.77 ms |
+| Paged attention | MPS, 256 prompt tokens, 16-token pages, original KV precision, TPOT | 175.15 → 19.97 ms |
+| Paged attention with INT8 KV | Same MPS workload, INT8 KV, TPOT | 170.36 → 36.71 ms |
 
-</details>
+The weight comparisons use each revision's tuned settings. Earlier runs used standard RoPE and one warm-up, while optimized MPS runs used cached RoPE and three warm-ups. With NF4, static weights shrank to 302.07 MiB (from 1,136.88 MiB in BF16) and prefill logit cosine similarity against same-device dense BF16 rose from 0.819 to 0.948. SnapKV retained 51.56% of the prompt KV after the budget fix, up from 26.56%, and used 25% fewer backing-buffer bytes in that run. The short-context paged attention test matched SDPA token IDs.
+
+### CUDA verification
+
+The current CUDA changes cover input guards, quantized matrix multiplication dispatch, fused RMSNorm selection, and graph validation. The verification uses static checks, CUDA FakeTensor dispatch and shape checks, and CPU numerical comparisons. Measurements above are Apple Silicon results (plus the earlier RTX 6000 Ada dense baseline). Current NVIDIA kernel execution, compilation, and graph replay still need a physical-device run. [CUDA parity tests](tests/test_cuda_optimization_and_parity.py)
 
 ## Tutorial index
 

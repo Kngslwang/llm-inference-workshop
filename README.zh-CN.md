@@ -94,31 +94,26 @@ PyTorch 后端支持 Qwen2/2.5、Qwen3、Qwen3 MoE、Llama 3、Mistral、Gemma 2
 
 ## 实测结果
 
-### Apple Silicon 上的 Qwen3-0.6B
+### 稠密基线（`Qwen/Qwen3-0.6B`）
 
-以下结果在 Apple M4 Max 上使用真实 `Qwen/Qwen3-0.6B` 检查点和 PyTorch 2.9.1。每一行比较相应工作负载优化前后的表现。
+未量化的 `Qwen/Qwen3-0.6B` 预设（BF16 静态权重约 1.19 GB / 1,136.88 MiB）给出各后端的基础吞吐参考。Apple Silicon 上的 `batch=1` 解码受内存带宽制约，批处理则将一次权重读取分摊给多条序列。下表多请求配置的 `Output tok/s` 为整批汇总吞吐。
 
-| 改动 | 工作负载与指标 | 优化前 → 优化后 |
-| --- | --- | ---: |
-| INT8 权重缩放 | MPS，28 个提示词 token，生成 32 个 token，端到端吞吐 | 8.51 → 57.11 tok/s |
-| 每组 64 个权重的 NF4 | 相同 MPS 工作负载，端到端吞吐 | 4.73 → 15.98 tok/s |
-| FP8 查表和缩放 | 相同 MPS 工作负载，端到端吞吐 | 5.54 → 12.80 tok/s |
-| N-gram 索引查找 | 4,096 token 历史，单次提案耗时 | 0.5829 → 0.0089 ms |
-| 共享权重与原位更新草稿缓存 | MPS，同模型作为草稿的 A/B 对照，生成 32 token 的总耗时 | 1,069.8 → 573.6 ms |
-| 分块 SnapKV | MPS，256 token、每块 64 token、窗口 128 token，Prefill 耗时 | 508.36 → 111.77 ms |
-| 分页注意力 | MPS，256 个提示词 token，页大小 16 token，原精度 KV，TPOT | 175.15 → 19.97 ms |
-| 分页注意力与 INT8 KV | 相同 MPS 工作负载，INT8 KV，TPOT | 170.36 → 36.71 ms |
+#### Apple M4 Max（32 核 GPU，410 GB/s 统一内存带宽）
 
-权重量化两轮采用各版本的调优设置。旧版用标准 RoPE、热身一次，优化后 MPS 用缓存 RoPE、热身三次。NF4 的 Prefill logits 与同设备 BF16 基线的余弦相似度从 0.819 提高到 0.948。SnapKV 修正分块保留预算后，KV 保留率从 26.56% 回到 51.56%，该次运行的缓存底层缓冲少占 25% 字节。短上下文分页注意力实测生成的 token ID 与 SDPA 一致。
+测试提示词为 `The capital of France is`，批大小与生成上限见下表。在本机对比时请固定相同的 `--output-tokens`。“有效权重带宽”按 `batch=1` 算法口径 `静态权重 GB × Output tok/s` 估算（不含 KV 读写）；`batch=2 / 4` 在多序列间复用同一遍权重读取，CPU 核亦不会打满 410 GB/s 的 GPU 内存总线。
 
-### CUDA 验证范围
+| 预设 / 后端 | 精度 | Batch | 输出 Tokens | TTFT | TPOT | Output tok/s | 有效权重带宽（占 410 GB/s） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 1 | 64 | 8.04 ms | 4.31 ms | **228.95** | ~273 GB/s (~66%) |
+| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 2 / 4 | 64 | 12.45 / 15.36 ms | — | **426.98 / 794.23** | — |
+| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 1 | 64 | 9.32 ms | 8.19 ms | 121.86 | ~145 GB/s (~35%) |
+| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 2 / 4 | 64 | 17.37 / 22.47 ms | — | 195.42 / 377.34 | — |
+| MPS (`standard`, `qkv=packed`) | `bf16` | 1 | 32 | 19.27 ms | 17.92 ms | 55.65 | ~66 GB/s (~16%) |
+| CPU (`sdpa`, `qkv=packed`) | `fp32` | 1 | 32 | 65.27 ms | 24.78 ms | 38.39 | — |
 
-本轮 CUDA 改动覆盖输入校验、量化矩阵乘分派、融合 RMSNorm 和 Graph 配置。验证使用静态检查、CUDA FakeTensor 分派与形状检查，以及 CPU 数值对照。上表是 Apple Silicon 实测。本轮 NVIDIA 核函数、编译产物和 CUDA Graph 重放仍待实卡运行。 [CUDA 等价性测试](tests/test_cuda_optimization_and_parity.py)
+#### NVIDIA RTX 6000 Ada（历史 CUDA Graph 基线）
 
-<details>
-<summary>NVIDIA RTX 6000 Ada 历史基线</summary>
-
-本轮改动之前的硬件实测。使用 PyTorch 2.8 和 BF16，两条提示词分别为 5 和 19 token，每条生成 32 token，预热 5 次并计时 30 批。
+该硬件实测早于本轮量化、Prefill 与投机解码改动。测试使用 PyTorch 2.8 和 BF16，两条提示词分别为 5 和 19 token（`batch=2`），每条生成 32 token，预热 5 次并计时 30 批。`Output tok/s` 为两条提示词的汇总吞吐。
 
 | 优化里程碑配置 | TTFT P50 | TPOT P50 | Output tok/s |
 | --- | ---: | ---: | ---: |
@@ -129,23 +124,28 @@ PyTorch 后端支持 Qwen2/2.5、Qwen3、Qwen3 MoE、Llama 3、Mistral、Gemma 2
 | 批量 KV + `flash-graph` 图重放 | 14.56 ms | 3.75 ms | 487.09 |
 | 编译 RMSNorm/RoPE + 融合残差 + Packed SwiGLU | 15.94 ms | 2.18 ms | **761.21** |
 
-</details>
+### PyTorch Eager 单请求消融（Apple M4 Max，`batch=1`）
 
-<details>
-<summary>CPU、MPS 和 MLX 预设历史实测</summary>
+下表在同款 Apple M4 Max（32 核 GPU，410 GB/s）上使用 `Qwen/Qwen3-0.6B` 与 PyTorch 2.9.1，对照各项代码优化前后的单请求耗时与吞吐。MPS 上的运行时权重量化走纯 PyTorch eager 路径，要求 `mlp=separate`，无自定义融合 Metal GEMV 核函数，侧重省显存与代码可读性；MPS 分页注意力同样走 eager 参考实现。
 
-测试机为 Apple M4 Max，提示词为 `The capital of France is`，批大小与生成上限见下表。在自己的机器上对比时，请用相同的 `--output-tokens` 参数。
+在 28 提示词 token、32 输出 token 的同口径端到端测试中，MPS 稠密 BF16 达到 `86.37 tok/s`（有效权重带宽约 103 GB/s，占 410 GB/s 的 ~25%）。运行时量化路径的有效权重带宽分别约占 410 GB/s 的 ~8%（INT8，`57.11 tok/s`，~34 GB/s）、~1%（NF4，`15.98 tok/s`，~5 GB/s）和 ~2%（FP8，`12.80 tok/s`，~8 GB/s）。macOS `IOAccelerator` 在 28 token 对话提示词上的采样印证了瓶颈来源：原生 MLX 保持约 96% GPU 活跃度（端到端有效权重带宽约 53%）；稠密 MPS 平均 GPU 活跃度约 58%，主要损耗在 Python/MPS eager 调度空隙；INT8 平均约 59%，NF4 与 FP8 虽然 GPU 活跃度达约 89%，但大部分周期消耗在未融合查表与临时解包张量读写上。
 
-| 预设 / 后端 | 精度 | Batch | 输出 Tokens | TTFT | TPOT | Output tok/s |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| CPU (`sdpa`, `qkv=packed`) | `fp32` | 1 | 32 | 65.27 ms | 24.78 ms | 38.39 |
-| MPS (`standard`, `qkv=packed`) | `bf16` | 1 | 32 | 19.27 ms | 17.92 ms | 55.65 |
-| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 1 | 64 | 9.32 ms | 8.19 ms | 121.86 |
-| [`qwen3-mps.xml`](configs/qwen3-mps.xml) (`sdpa` + `F.rms_norm`) | `bf16` | 2 / 4 | 64 | 17.37 / 22.47 ms | — | 195.42 / 377.34 |
-| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 1 | 64 | 8.04 ms | 4.31 ms | **228.95** |
-| [`qwen3-mlx.xml`](configs/qwen3-mlx.xml) (`sdpa` + `async_eval`) | `bf16` | 2 / 4 | 64 | 12.45 / 15.36 ms | — | **426.98 / 794.23** |
+| 改动 | 工作负载与指标（`batch=1`） | 优化前 → 优化后 |
+| --- | --- | ---: |
+| INT8 权重缩放 | MPS，28 个提示词 token，生成 32 个 token，端到端吞吐 | 8.51 → 57.11 tok/s |
+| 均匀 INT4 → 每组 64 个权重的 NF4 | 相同 MPS 工作负载，端到端吞吐 | 4.73 → 15.98 tok/s |
+| FP8 查表和缩放 | 相同 MPS 工作负载，端到端吞吐 | 5.54 → 12.80 tok/s |
+| N-gram 索引查找 | CPU，4,096 token 历史，单次提案耗时 | 0.5829 → 0.0089 ms |
+| 共享权重与原位更新草稿缓存 | MPS，同模型作为草稿的 A/B 对照，生成 32 token 的总耗时 | 1,069.8 → 573.6 ms |
+| 分块 SnapKV | MPS，256 token、每块 64 token、窗口 128 token，Prefill 耗时 | 508.36 → 111.77 ms |
+| 分页注意力 | MPS，256 个提示词 token，页大小 16 token，原精度 KV，TPOT | 175.15 → 19.97 ms |
+| 分页注意力与 INT8 KV | 相同 MPS 工作负载，INT8 KV，TPOT | 170.36 → 36.71 ms |
 
-</details>
+权重量化两轮采用各版本的调优设置。旧版用标准 RoPE、热身一次，优化后 MPS 用缓存 RoPE、热身三次。NF4 将静态权重降至 302.07 MiB（BF16 为 1,136.88 MiB），Prefill logits 与同设备 BF16 基线的余弦相似度从 0.819 提高到 0.948。SnapKV 修正分块保留预算后，KV 保留率从 26.56% 回到 51.56%，该次运行的缓存底层缓冲少占 25% 字节。短上下文分页注意力实测生成的 token ID 与 SDPA 一致。
+
+### CUDA 验证范围
+
+本轮 CUDA 改动覆盖输入校验、量化矩阵乘分派、融合 RMSNorm 和 Graph 配置。验证使用静态检查、CUDA FakeTensor 分派与形状检查，以及 CPU 数值对照。上表消融为 Apple Silicon 实测（历史稠密基线另含 RTX 6000 Ada）。本轮 NVIDIA 核函数、编译产物和 CUDA Graph 重放仍待实卡运行。 [CUDA 等价性测试](tests/test_cuda_optimization_and_parity.py)
 
 ## 教程索引
 

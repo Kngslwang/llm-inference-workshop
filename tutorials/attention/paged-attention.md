@@ -47,7 +47,7 @@ python -m llm_inference_workshop.web --config configs/qwen3-paged.xml
 
 - Select **Paged** KV allocation for blockwise attention. Native MLX uses contiguous KV. Context parallelism has its own backend with original-precision contiguous storage.
 - For short contexts, one gather can reuse the SDPA kernels at the cost of a temporary contiguous view of the sequence. Chunked online softmax bounds the size of its working tensors. Measure both on your prompt lengths.
-- On an Apple M4 Max with Qwen3-0.6B, a 256-token prompt and 16-token pages, original-precision paged TPOT improved from 175.15 to 19.97 ms. With INT8 KV it improved from 170.36 to 36.71 ms. These runs matched SDPA on the generated token IDs. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
+- On an Apple M4 Max (32-core GPU, 410 GB/s) with Qwen3-0.6B, a 256-token prompt and 16-token pages, original-precision paged TPOT improved from 175.15 to 19.97 ms. With INT8 KV it improved from 170.36 to 36.71 ms. These runs matched SDPA on the generated token IDs. Both numbers come from a `batch=1` eager PyTorch MPS reference path without a custom Metal kernel; see the dense MPS (`121.86 tok/s`) and MLX (`228.95 tok/s`) baselines in the measurements table. [Measurement details](https://github.com/Kngslwang/llm-inference-workshop#measurements)
 
 ### References
 
