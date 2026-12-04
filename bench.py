@@ -238,7 +238,7 @@ def compare(args, request, device) -> None:
             sdpa_attention if options.attention == AttentionBackend.SDPA else standard_attention
         )
 
-        def generate():
+        def generate(model=model):
             packed = options.input_layout == "packed"
             if len(sequences) == 1:
                 return greedy_tokens(
@@ -257,7 +257,7 @@ def compare(args, request, device) -> None:
                 time_generation(generate, device, distributed, torch, input_tokens, synchronize=synchronize_device)
                 for _ in range(args.runs)
             ]
-        del model
+        del generate, model
         ttft = median(item["ttft_ms"] for item in samples)
         total = median(item["latency_ms"] for item in samples)
         throughput = len(sequences) * median(item["throughput"] for item in samples)

@@ -96,7 +96,6 @@ def main():
             for ids in prompts:
                 generate(ids)
             results = [[generate(ids) for _ in range(runs)] for ids in prompts]
-        del model
         total = sum(median(elapsed for _, elapsed in group) for group in results)
         first = sum(median(ttft for ttft, _ in group) for group in results) / len(prompts)
         return total / len(prompts) * 1000, first * 1000, len(prompts) * args.output_tokens / total
