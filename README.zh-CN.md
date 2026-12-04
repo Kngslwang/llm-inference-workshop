@@ -35,9 +35,9 @@ llm-inference-workshop --config configs/qwen3-cpu.xml \
 
 ## 第一次实验
 
-1. 用快速开始中的任一 PyTorch 预设启动 Playground。粘贴一段含有重复结构的表格或代码，将 **Max tokens per prompt** 设为 32。
+1. 用快速开始中的任一 PyTorch 预设启动 Playground。粘贴 `Repeat exactly: alpha beta gamma delta. alpha beta gamma`，将 **Max tokens per prompt** 设为 32。
 2. 用 **Normal greedy** 跑两次，以第二次作为热身后的基线。在 **Decode** 视图把 **Decoding strategy** 切换为 **N-gram lookup**，热身一次后用同一条提示词再运行。
-3. 在 **Compare runs** 中对比输出内容及每个输出 token 的耗时（TPOT）。**Acceptance rate** 是草稿 token 的接受比例，**Tokens per step** 将解码输出的 token 数除以目标模型执行的步数。重复结构越多，N-gram 越容易找到候选。 [N-gram 教程](tutorials/decoding/ngram-speculation.md)
+3. 在 **Compare runs** 中对比输出内容及每个输出 token 的耗时（TPOT）。**Acceptance rate** 是草稿 token 的接受比例，**Tokens / step** 将解码 token 数（含停止 token）除以目标模型执行的步数。重复结构越多，N-gram 越容易找到候选。 [N-gram 教程](tutorials/decoding/ngram-speculation.md)
 
 接下来可以换成长提示词，将 **Prefill compression** 从 **Original prefill (full KV)** 切换到 **SnapKV pooling**，比较 KV 保留比例、首 token 延迟（TTFT）和回答内容。压缩会移除部分上下文，建议用自己的任务检查回答质量。若要试 **CUDA Graph**，先安装匹配的 FlashAttention 2，再启动优化后的 Graph 预设，并对每种 batch 形状分别热身。 [SnapKV 教程](tutorials/prefill-compression/snapkv.md) · [CUDA Graph 教程](tutorials/decode/cuda-graph-decoding.md)
 
@@ -57,7 +57,7 @@ PyTorch 后端支持 Qwen2/2.5、Qwen3、Qwen3 MoE、Llama 3、Mistral、Gemma 2
 
 | 功能 | PyTorch CPU / MPS / CUDA | 原生 MLX |
 | --- | --- | --- |
-| 注意力与 KV 分配 | Standard、SDPA、Paged。Flash 和 CUDA Graph 需要 CUDA 与 FlashAttention 2。 | Standard、SDPA、连续 KV |
+| 注意力与 KV 分配 | Standard、SDPA、Paged。Eager FlashAttention 通过 PyTorch 在 CUDA 上运行。Graph 重放还需要 FlashAttention 2。 | Standard、SDPA、连续 KV |
 | 调度与前缀复用 | 静态、连续、缓存感知调度。缓存配置允许时可用 Hash APC 和 Radix。 | 支持相同的调度与前缀策略 |
 | 运行时量化 | INT8、以 `int4` 启用的 NF4、FP8 权重，可选 INT8 KV。 | 原精度 |
 | 预量化检查点 | FP8、FP8 compressed-tensors、AWQ GEMM、GPTQ、ModelOpt FP8/NVFP4/MXFP8。加载时还原浮点权重，可再启用运行时量化。 | 未量化检查点 |

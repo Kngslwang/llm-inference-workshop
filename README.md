@@ -35,9 +35,9 @@ llm-inference-workshop --config configs/qwen3-cpu.xml \
 
 ## First experiment
 
-1. Launch a PyTorch preset from the quick start. Paste a piece of text with several repeated lines, such as a table or code with repeated structure. Set **Max tokens per prompt** to 32.
+1. Launch a PyTorch preset from the quick start. Paste `Repeat exactly: alpha beta gamma delta. alpha beta gamma` and set **Max tokens per prompt** to 32.
 2. Run the prompt twice with **Normal greedy** so you have a warm baseline. In the **Decode** view, set **Decoding strategy** to **N-gram lookup**, warm up once, then run the same prompt again.
-3. In **Compare runs**, check the output and compare time per output token (TPOT). **Acceptance rate** tells you how often the target accepted draft tokens. **Tokens per step** divides emitted decode tokens by target forward steps. Repetitions give the lookup more chances to propose tokens. [N-gram tutorial](tutorials/decoding/ngram-speculation.md)
+3. In **Compare runs**, check the output and compare time per output token (TPOT). **Acceptance rate** tells you how often the target accepted draft tokens. **Tokens / step** divides decode tokens, including a stop token, by target forward steps. Repetitions give the lookup more chances to propose tokens. [N-gram tutorial](tutorials/decoding/ngram-speculation.md)
 
 For a second experiment, use a long prompt and switch **Prefill compression** from **Original prefill (full KV)** to **SnapKV pooling**. Compare KV retained ratio, time to first token (TTFT), and the answer itself. Prefill compression removes context, so evaluate answer quality on prompts you care about. For the **CUDA graph** exercise, install a compatible FlashAttention 2 build, launch the optimized graph preset, and warm up each batch shape before timing. [SnapKV tutorial](tutorials/prefill-compression/snapkv.md) · [CUDA graph tutorial](tutorials/decode/cuda-graph-decoding.md)
 
@@ -57,7 +57,7 @@ The PyTorch backend covers Qwen2/2.5, Qwen3 and Qwen3 MoE, Llama 3, Mistral, Gem
 
 | Feature | PyTorch CPU / MPS / CUDA | Native MLX |
 | --- | --- | --- |
-| Attention and KV allocation | Standard, SDPA, paged. Flash and CUDA graphs require CUDA and FlashAttention 2. | Standard, SDPA, contiguous KV |
+| Attention and KV allocation | Standard, SDPA, paged. Eager FlashAttention uses PyTorch on CUDA. Graph replay also requires FlashAttention 2. | Standard, SDPA, contiguous KV |
 | Scheduler and prefix reuse | Static, continuous, cache-aware. Hash-based APC and radix when the cache settings allow reuse. | Same schedulers and prefix policies |
 | Runtime quantization | INT8, NF4 under `int4`, and FP8 weights. Optional INT8 KV. | Original precision |
 | Pre-quantized checkpoints | FP8, FP8 compressed-tensors, AWQ GEMM, GPTQ, ModelOpt FP8/NVFP4/MXFP8. The loader reconstructs floating-point weights before optional runtime quantization. | Unquantized checkpoints |
