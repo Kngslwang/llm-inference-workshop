@@ -10,15 +10,15 @@ from ...config import EngineConfig
 from ...layers.variants import configure_layers
 from ...models.registry import get_model_spec, resolve_model_class
 from ..parallelism.runtime import (
-    BackendDevice,
-    MLX_DEVICE,
-    device_name,
-    generation_device,
-    mlx_is_available,
+    BackendDevice as BackendDevice,
+    MLX_DEVICE as MLX_DEVICE,
+    device_name as device_name,
+    generation_device as generation_device,
+    mlx_is_available as mlx_is_available,
     mps_is_available,
-    resolve_device_name,
-    resolve_target_device,
-    synchronize_device,
+    resolve_device_name as resolve_device_name,
+    resolve_target_device as resolve_target_device,
+    synchronize_device as synchronize_device,
 )
 
 

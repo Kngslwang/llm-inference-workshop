@@ -249,6 +249,17 @@ class InferenceEngine:
         ):
             raise ValueError("Inkling-2-Loop requires standard, sdpa, or paged attention")
         self.attention = self.backends[options.attention]
+        # MPS BF16 SDPA can change an INT8 weight + INT8 KV model's
+        # greedy token when the query grows from one token to a draft.
+        self._sequential_verification = (
+            self.decoding is not DecodingStrategy.NORMAL
+            and self.device.type == "mps"
+            and self.attention is sdpa_attention
+            and options.compression.weight_quantization == "int8"
+            and int8
+            and not paged
+            and self._probe_model_dtype(model, self.device) == torch.bfloat16
+        )
         self.graph_decoder = None
         if options.attention == AttentionBackend.FLASH_GRAPH:
             self.graph_decoder = GraphDecoder(
@@ -296,17 +307,6 @@ class InferenceEngine:
         }.get(dtype_name, torch.float32)
 
     def _build_proposer(self, options, model, draft_model):
-        draft_attention = (
-            AttentionBackend.STANDARD
-            if AttentionBackend(options.attention) is AttentionBackend.STANDARD
-            else AttentionBackend.SDPA
-        )
-        draft_kernel = (
-            standard_attention
-            if draft_attention is AttentionBackend.STANDARD
-            else sdpa_attention
-        )
-
         def resolve_draft_decoder():
             if draft_model is not None:
                 if draft_model.config.vocab_size != model.config.vocab_size:
@@ -330,12 +330,19 @@ class InferenceEngine:
                 draft_model_id=None,
                 decoding="normal",
                 prefix="none",
-                attention=draft_attention.value,
+                attention="sdpa",
                 kv_cache="contiguous",
                 graph_scope="decoder",
                 compression=CompressionConfig(),
             )
             return load_model(draft_ckpt, draft_cfg, self.device, draft_options)
+
+        def draft_kernel(draft):
+            # Self-draft can share the target's standard math. Independent
+            # decoders have a contiguous draft cache and can use SDPA.
+            if draft is model and self.attention is standard_attention:
+                return standard_attention
+            return sdpa_attention
 
         target_dtype = self._probe_model_dtype(model, self.device)
         if self.decoding is DecodingStrategy.NORMAL:
@@ -343,7 +350,8 @@ class InferenceEngine:
         if self.decoding is DecodingStrategy.NGRAM:
             return NgramProposer(ngram_size=options.ngram_size)
         if self.decoding is DecodingStrategy.DRAFT:
-            return DraftModelProposer(resolve_draft_decoder(), self.device, attention_kernel=draft_kernel)
+            draft = resolve_draft_decoder()
+            return DraftModelProposer(draft, self.device, attention_kernel=draft_kernel(draft))
         if self.decoding is DecodingStrategy.TREE_SPECULATION:
             loaded_draft = resolve_draft_decoder() if (draft_model is not None or options.draft_model_id) else None
             return TreeDraftProposer(
@@ -351,7 +359,7 @@ class InferenceEngine:
                 ngram_size=options.ngram_size,
                 draft_model=loaded_draft,
                 device=self.device,
-                attention_kernel=draft_kernel,
+                attention_kernel=draft_kernel(loaded_draft),
             )
         if self.decoding is DecodingStrategy.MEDUSA:
             head_dir = resolve_checkpoint(
@@ -673,27 +681,28 @@ class InferenceEngine:
 
         last_tok = req.output[-1]
         verify_cache = self._wrap_spec_cache(req.cache)
+        verify_options = {
+            "attention_kernel": self.attention,
+            "device": self.device,
+            "sequential": self._sequential_verification,
+            "stop_ids": None if req.ignore_eos else self.stop_ids,
+        }
         if self.decoding in (DecodingStrategy.NGRAM, DecodingStrategy.DRAFT):
             if req._spec_history is None:
                 req._spec_history = [*req.prompt, *req.output]
             drafts = self.proposer.propose(req.id, req._spec_history, max_draft)
-            res = verify_linear(
-                self.model, verify_cache, last_tok, drafts, attention_kernel=self.attention, device=self.device,
-            )
+            res = verify_linear(self.model, verify_cache, last_tok, drafts, **verify_options)
         elif self.decoding is DecodingStrategy.TREE_SPECULATION:
             if req._spec_history is None:
                 req._spec_history = [*req.prompt, *req.output]
             tree = self.proposer.propose_tree(
                 req.id, req._spec_history, max_draft, max_nodes=min(self.proposer.max_nodes, max_tree_nodes),
             )
-            res = verify_tree(
-                self.model, verify_cache, tree, attention_kernel=self.attention, device=self.device,
-            )
+            res = verify_tree(self.model, verify_cache, tree, **verify_options)
         elif self.decoding is DecodingStrategy.MEDUSA:
             drafts = self.proposer.propose(req.id, req.last_hidden, max_draft)
             res = verify_linear(
-                self.model, verify_cache, last_tok, drafts, attention_kernel=self.attention,
-                device=self.device, return_hidden=True,
+                self.model, verify_cache, last_tok, drafts, return_hidden=True, **verify_options,
             )
             req.last_hidden = res.last_hidden
         elif self.decoding is DecodingStrategy.EAGLE:
@@ -702,8 +711,7 @@ class InferenceEngine:
                 req.id, last_tok, prior_hidden, base_logical, max_draft, attention_kernel=self.attention,
             )
             res = verify_linear(
-                self.model, verify_cache, last_tok, drafts, attention_kernel=self.attention,
-                device=self.device, return_hidden=True,
+                self.model, verify_cache, last_tok, drafts, return_hidden=True, **verify_options,
             )
             self.proposer.commit_steps(
                 req.id, [last_tok, *res.emitted_tokens[:-1]], prior_hidden, res.hidden_sequence,
@@ -715,7 +723,7 @@ class InferenceEngine:
 
         req.draft_tokens += res.draft_count
         req.accepted_tokens += res.accepted_count
-        req.decode_steps += 1
+        req.decode_steps += res.target_steps
         events = []
         for idx, token in enumerate(res.emitted_tokens):
             stopped = not req.ignore_eos and token in self.stop_ids
@@ -728,7 +736,7 @@ class InferenceEngine:
                 req.id, None if stopped else token, finished, req.reused,
                 draft_tokens=res.draft_count if idx == 0 else 0,
                 accepted_tokens=res.accepted_count if idx == 0 else 0,
-                decode_steps=1 if idx == 0 else 0,
+                decode_steps=res.target_steps if idx == 0 else 0,
             ))
             if finished:
                 self.cancel(req.id)

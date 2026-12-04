@@ -53,6 +53,7 @@ class VerificationResult:
     accepted_count: int
     last_hidden: Optional[Tensor] = None
     hidden_sequence: Optional[Tensor] = None
+    target_steps: int = 1
 
 
 def _logical_seq_length(cache, layer_idx: int = 0) -> int:
@@ -842,6 +843,49 @@ class EagleHeadAdapter(nn.Module):
             self.clear_request(req_id)
 
 
+def _verify_sequential(
+    target_model,
+    cache,
+    tokens: list[int],
+    children: list[list[int]],
+    draft_count: int,
+    *,
+    attention_kernel,
+    device: torch.device,
+    return_hidden: bool,
+    stop_ids: Optional[set[int]],
+) -> VerificationResult:
+    # Match greedy's single-token matmul and attention shapes. Only the verified
+    # branch writes to the cache, so rejected candidates require no rollback.
+    emitted = []
+    hidden = []
+    node = 0
+    accepted = 0
+    while True:
+        input_ids = torch.tensor([[tokens[node]]], dtype=torch.long, device=device)
+        out = target_model(
+            input_ids, past_key_values=cache, use_cache=True, logits_to_keep=1,
+            attention_kernel=attention_kernel, return_hidden_states=return_hidden,
+        )
+        pred = int(out.logits[0, 0].argmax().item())
+        emitted.append(pred)
+        if return_hidden and out.last_hidden_state is not None:
+            hidden.append(out.last_hidden_state)
+        next_node = next((child for child in children[node] if tokens[child] == pred), None)
+        if next_node is None:
+            break
+        accepted += 1
+        if stop_ids and pred in stop_ids:
+            break
+        node = next_node
+    return VerificationResult(
+        emitted, draft_count, accepted,
+        last_hidden=hidden[-1] if hidden else None,
+        hidden_sequence=torch.cat(hidden, dim=1) if hidden else None,
+        target_steps=len(emitted),
+    )
+
+
 @torch.inference_mode()
 def verify_linear(
     target_model,
@@ -852,10 +896,18 @@ def verify_linear(
     attention_kernel,
     device: torch.device,
     return_hidden: bool = False,
+    sequential: bool = False,
+    stop_ids: Optional[set[int]] = None,
 ) -> VerificationResult:
-    """Losslessly verify ``[last_token, *draft_tokens]`` in one target forward pass."""
-    base_len = cache.get_seq_length()
+    """Verify a linear draft, using a batched target forward when supported."""
     candidate = [last_token, *draft_tokens]
+    if sequential and draft_tokens:
+        return _verify_sequential(
+            target_model, cache, candidate, [[i] for i in range(1, len(candidate))] + [[]],
+            len(draft_tokens), attention_kernel=attention_kernel, device=device,
+            return_hidden=return_hidden, stop_ids=stop_ids,
+        )
+    base_len = cache.get_seq_length()
     input_ids = torch.tensor([candidate], dtype=torch.long, device=device)
     out = target_model(
         input_ids,
@@ -896,10 +948,10 @@ def verify_tree(
     attention_kernel,
     device: torch.device,
     return_hidden: bool = False,
+    sequential: bool = False,
+    stop_ids: Optional[set[int]] = None,
 ) -> VerificationResult:
-    """Losslessly verify a ``DraftTree`` in one forward pass using 2-D ancestor masking."""
-    base_len = cache.get_seq_length()
-    base_logical = _logical_seq_length(cache)
+    """Verify a draft tree, batching its nodes with an ancestor mask when supported."""
     if len(tree.tokens) == 1:
         return verify_linear(
             target_model, cache, tree.tokens[0], [],
@@ -910,7 +962,15 @@ def verify_tree(
     for node_idx, parent_idx in enumerate(tree.parents):
         if parent_idx >= 0:
             children[parent_idx].append(node_idx)
+    if sequential:
+        return _verify_sequential(
+            target_model, cache, tree.tokens, children, max(tree.depths),
+            attention_kernel=attention_kernel, device=device,
+            return_hidden=return_hidden, stop_ids=stop_ids,
+        )
 
+    base_len = cache.get_seq_length()
+    base_logical = _logical_seq_length(cache)
     input_ids = torch.tensor([tree.tokens], dtype=torch.long, device=device)
     cache_position = base_logical + torch.tensor(tree.depths, dtype=torch.long, device=device)
     position_ids = cache_position.unsqueeze(0)

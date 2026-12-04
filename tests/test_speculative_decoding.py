@@ -16,7 +16,6 @@ from tests import (
     create_tiny_decoder_checkpoint,
     create_tiny_qwen3_checkpoint,
     create_tiny_tokenizer,
-    mlx_available,
 )
 from tests.test_model_families import _create_gemma_checkpoint, _create_inkling2_checkpoint
 from llm_inference_workshop.cli import read_config
@@ -31,7 +30,6 @@ from llm_inference_workshop.engine.decoding.speculative import (
     DraftModelProposer,
     DraftTree,
     EagleHeadAdapter,
-    MedusaHeadAdapter,
     NgramProposer,
     TreeAttentionMetadata,
     TreeDraftProposer,
@@ -718,7 +716,14 @@ class M3OptimizationAndFixRegressionTest(unittest.TestCase):
                 model_id=str(target_dir), draft_model_id=str(draft_dir),
                 device="cpu", decoding="draft", attention=AttentionBackend.STANDARD, speculative_tokens=3,
             )) as eng_std:
-                self.assertIs(eng_std.proposer.attention_kernel, standard_attention)
+                self.assertIs(eng_std.attention, standard_attention)
+                self.assertIs(eng_std.proposer.attention_kernel, sdpa_attention)
+
+            with InferenceEngine.from_pretrained(EngineConfig(
+                model_id=str(target_dir), draft_model_id=str(target_dir),
+                device="cpu", decoding="draft", attention=AttentionBackend.STANDARD, speculative_tokens=3,
+            )) as self_draft:
+                self.assertIs(self_draft.proposer.attention_kernel, standard_attention)
 
             with InferenceEngine.from_pretrained(EngineConfig(
                 model_id=str(target_dir), draft_model_id=str(draft_dir),

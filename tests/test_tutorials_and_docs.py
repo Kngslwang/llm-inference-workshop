@@ -1,7 +1,6 @@
 """Automated validation for Web tutorial rendering, all 64 tutorials, and EN/ZH READMEs."""
 
 from html import escape
-import json
 from pathlib import Path
 import re
 import tempfile

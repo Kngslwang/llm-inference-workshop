@@ -8,12 +8,11 @@ import unittest
 import torch
 from safetensors.torch import save_file
 
-from tests import create_tiny_decoder_checkpoint, create_tiny_tokenizer, mlx_available, mps_available
+from tests import create_tiny_tokenizer, mlx_available
 from llm_inference_workshop.cli import read_config
 from llm_inference_workshop.config import EngineConfig
 from llm_inference_workshop.engine.attention import AttentionBackend, QKVProjection
 from llm_inference_workshop.engine.attention.flash import flash_attention
-from llm_inference_workshop.engine.attention.online import paged_attention
 from llm_inference_workshop.engine.attention.sdpa import sdpa_attention
 from llm_inference_workshop.engine.attention.standard import standard_attention
 from llm_inference_workshop.engine.compression.formats import pack_modelopt_mxfp8, pack_modelopt_nvfp4

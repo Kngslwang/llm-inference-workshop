@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from statistics import mean
 from threading import Event, Thread
 from time import perf_counter
+from typing import Optional
 
 import torch
 import torch.distributed as dist

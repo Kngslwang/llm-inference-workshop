@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from typing import Optional
 
-from .attention import AttentionBackend, QKVProjection
+from .attention import QKVProjection
 from .kv_cache import KVCacheAllocation
 from .parallelism import ParallelismStrategy
 from .parallelism.runtime import MLX_DEVICE, resolve_target_device
@@ -235,7 +235,6 @@ class MLXLinear:
         self.bias = mx.zeros((out_features,), dtype=dtype) if bias else None
 
     def __call__(self, x):
-        import mlx.core as mx
 
         out = x @ self.weight.T
         if self.bias is not None:
